@@ -412,7 +412,7 @@ jobs:
 
     steps:
       - name: Checkout caller repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Resolve macos-cross-action repository and ref
         id: resolve-action
@@ -431,7 +431,7 @@ jobs:
           echo "action_ref=${ACTION_REF}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout macos-cross-action runtime (retained for post.mjs teardown)
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           repository: ${{ steps.resolve-action.outputs.action_repo }}
           ref: ${{ steps.resolve-action.outputs.action_ref }}

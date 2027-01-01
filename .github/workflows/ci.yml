@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Setup Python 3.14
         uses: actions/setup-python@v7
@@ -225,7 +225,7 @@ jobs:
     needs: unit-tests
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Cache Apple SDK and toolchain
         uses: actions/cache@v6
@@ -245,7 +245,7 @@ jobs:
     needs: [unit-tests, stage-sdk]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Install Rust stable toolchain with Apple Darwin targets
         uses: dtolnay/rust-toolchain@stable
@@ -343,7 +343,7 @@ jobs:
     needs: [unit-tests, stage-sdk]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Restore cached Apple SDK and toolchain
         uses: actions/cache/restore@v6
@@ -402,7 +402,7 @@ jobs:
     needs: [unit-tests, stage-sdk]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Setup Go 1.27
         uses: actions/setup-go@v7
@@ -474,7 +474,7 @@ jobs:
     needs: [unit-tests, stage-sdk]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Setup JDK 21
         uses: actions/setup-java@v6
@@ -561,7 +561,7 @@ jobs:
     needs: [unit-tests, stage-sdk]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Restore cached Apple SDK and toolchain
         uses: actions/cache/restore@v6
@@ -654,7 +654,7 @@ jobs:
     needs: [unit-tests, stage-sdk]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Restore cached Apple SDK and toolchain
         uses: actions/cache/restore@v6
@@ -793,7 +793,7 @@ jobs:
     needs: [unit-tests]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Setup macOS cross-compilation toolchain on ARM64 Linux (latest-universal)
         uses: ./actions/setup
@@ -891,7 +891,7 @@ jobs:
     needs: [unit-tests, stage-sdk]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Restore cached Apple SDK and toolchain
         uses: actions/cache/restore@v6
@@ -1014,7 +1014,7 @@ jobs:
     needs: [unit-tests, stage-sdk]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Restore cached Apple SDK and toolchain
         uses: actions/cache/restore@v6
@@ -1230,7 +1230,7 @@ jobs:
       APPLE_CROSS_SWIFT_MODULE_CACHE: /tmp/macos-cross-sdk-cache/swift-module-cache
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Restore cached Apple SDK and toolchain
         uses: actions/cache/restore@v6
@@ -1350,7 +1350,7 @@ jobs:
       APPLE_CROSS_FLAT_SDK: "1"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Setup Python 3.14 on Windows
         uses: actions/setup-python@v7

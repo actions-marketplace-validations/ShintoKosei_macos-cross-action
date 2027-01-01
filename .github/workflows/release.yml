@@ -45,7 +45,7 @@ jobs:
           echo "floating=${FLOATING}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout release tag
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ steps.meta.outputs.tag }}
           fetch-depth: 0

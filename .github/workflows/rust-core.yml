@@ -67,7 +67,7 @@ jobs:
           - windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Install Rust 1.101.0 with clippy
         uses: dtolnay/rust-toolchain@1.101.0
@@ -112,7 +112,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Install Rust 1.101.0 with wasm32-wasip1 target
         uses: dtolnay/rust-toolchain@1.101.0
@@ -203,7 +203,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Install Rust MSRV 1.85.0
         uses: dtolnay/rust-toolchain@1.85.0
