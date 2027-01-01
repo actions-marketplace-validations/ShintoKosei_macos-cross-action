@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Hot Path 4: `apple-cross-core udzo-compress`
+//! Hot Path 4: `apple-cross-core udzo-compress` & shared `IsoSectorSource` SIMD UDZO engine.
 //!
 //! `rayon` all-core parallel UDIF v4 `UDZO` `.dmg` compressor using pure-Rust
 //! SIMD `flate2` (`zlib-rs`), `crc32fast::Hasher::combine`, and `memmap2`.
-//! Partitions raw ISO9660+RockRidge or HFS+ images into 1 MiB zlib runs
+//! Partitions raw ISO9660+RockRidge or virtual `BundleVfs` images into 1 MiB zlib runs
 //! (`0x80000005`) while preserving `>= 32 KiB` contiguous sparse zero runs
 //! (`0x00000000`), and emits exact `mish` chunk tables + XML `<plist>` + 512-byte
 //! `koly` v4 trailer verified by `src/udif_dmg_writer.py::verify_udzo_payload`.
@@ -22,10 +22,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const ISO_SECTOR_SIZE: usize = 2048;
+pub const ISO_SECTOR_SIZE: usize = 2048;
 #[cfg(test)]
 const UDIF_SECTOR_SIZE: u64 = 512;
 const ISO_TO_UDIF_SECTORS: u64 = 4;
@@ -51,6 +51,55 @@ const BLKX_TERMINATOR: u32 = 0xFFFF_FFFF;
 const DETERMINISTIC_SEGMENT_UUID: [u8; 16] = [
     0x85, 0x26, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00,
 ];
+
+/// Random-access virtual or memory-mapped 2048-byte logical block provider.
+/// Allows `dmg_pack` to stream directly from `.app` files into `rayon` SIMD `UDZO`
+/// workers without writing a temporary `.raw.iso` file to disk.
+pub trait IsoSectorSource: Sync {
+    fn total_iso_sectors(&self) -> usize;
+    fn is_sector_zero(&self, iso_lba: usize) -> Result<bool, String>;
+    fn read_iso_range(&self, start_iso: usize, count_iso: usize, dst: &mut [u8])
+        -> Result<(), String>;
+}
+
+struct SliceSectorSource<'a> {
+    raw: &'a [u8],
+    total_iso_sectors: usize,
+}
+
+impl IsoSectorSource for SliceSectorSource<'_> {
+    fn total_iso_sectors(&self) -> usize {
+        self.total_iso_sectors
+    }
+
+    fn is_sector_zero(&self, iso_lba: usize) -> Result<bool, String> {
+        let start = iso_lba * ISO_SECTOR_SIZE;
+        if start >= self.raw.len() {
+            return Ok(true);
+        }
+        let end = (start + ISO_SECTOR_SIZE).min(self.raw.len());
+        Ok(is_all_zero(&self.raw[start..end]))
+    }
+
+    fn read_iso_range(
+        &self,
+        start_iso: usize,
+        count_iso: usize,
+        dst: &mut [u8],
+    ) -> Result<(), String> {
+        let byte_start = start_iso * ISO_SECTOR_SIZE;
+        let byte_len = count_iso * ISO_SECTOR_SIZE;
+        debug_assert_eq!(dst.len(), byte_len);
+        let avail_start = byte_start.min(self.raw.len());
+        let avail_end = (byte_start + byte_len).min(self.raw.len());
+        let real_part = &self.raw[avail_start..avail_end];
+        dst[..real_part.len()].copy_from_slice(real_part);
+        if real_part.len() < byte_len {
+            dst[real_part.len()..].fill(0);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct UdzoCompressConfig {
@@ -86,7 +135,7 @@ enum PlannedRun {
     Zero { start_iso: usize, count_iso: usize },
 }
 
-fn is_all_zero(slice: &[u8]) -> bool {
+pub fn is_all_zero(slice: &[u8]) -> bool {
     let (prefix, aligned, suffix) = unsafe { slice.align_to::<u64>() };
     prefix.iter().all(|&b| b == 0)
         && aligned.iter().all(|&w| w == 0)
@@ -159,20 +208,16 @@ fn pack_koly_trailer(
     out[4..8].copy_from_slice(&KOLY_VERSION.to_be_bytes());
     out[8..12].copy_from_slice(&KOLY_SIZE.to_be_bytes());
     out[12..16].copy_from_slice(&UDIF_FLAGS_FLATTENED.to_be_bytes());
-    // running_data_fork_offset = 0 (16..24), data_fork_offset = 0 (24..32)
     out[32..40].copy_from_slice(&data_fork_length.to_be_bytes());
-    // rsrc_fork_offset = 0 (40..48), rsrc_fork_length = 0 (48..56)
-    out[56..60].copy_from_slice(&1u32.to_be_bytes()); // segment_number = 1
-    out[60..64].copy_from_slice(&1u32.to_be_bytes()); // segment_count = 1
+    out[56..60].copy_from_slice(&1u32.to_be_bytes());
+    out[60..64].copy_from_slice(&1u32.to_be_bytes());
     out[64..80].copy_from_slice(&segment_uuid);
     out[80..216].copy_from_slice(&pack_udif_checksum(data_fork_crc32));
     out[216..224].copy_from_slice(&xml_offset.to_be_bytes());
     out[224..232].copy_from_slice(&xml_length.to_be_bytes());
-    // 232..352: 120 reserved zero bytes
     out[352..488].copy_from_slice(&pack_udif_checksum(master_crc32));
     out[488..492].copy_from_slice(&UDIF_IMAGE_TYPE_DEVICE.to_be_bytes());
     out[492..500].copy_from_slice(&total_udif_sectors.to_be_bytes());
-    // 500..512: 12 reserved zero bytes
     out
 }
 
@@ -278,113 +323,58 @@ fn deterministic_or_time_uuid(deterministic: bool) -> [u8; 16] {
     b[1] ^= pid[1];
     b[2] ^= pid[2];
     b[3] ^= pid[3];
-    b[6] = (b[6] & 0x0F) | 0x40; // UUID v4
-    b[8] = (b[8] & 0x3F) | 0x80; // RFC 4122 variant
+    b[6] = (b[6] & 0x0F) | 0x40;
+    b[8] = (b[8] & 0x3F) | 0x80;
     b
 }
 
-pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport, String> {
-    let t0 = Instant::now();
-    if !cfg.input.is_file() {
-        return Err(format!(
-            "Input raw disk image does not exist: {}",
-            cfg.input.display()
-        ));
-    }
-    if let Some(parent) = cfg.output.parent() {
+#[allow(clippy::too_many_arguments)]
+pub fn compress_sector_source_to_udzo<S: IsoSectorSource>(
+    source: &S,
+    input_label: &str,
+    input_bytes: u64,
+    output: &Path,
+    volume_name: &str,
+    compression_level: u32,
+    deterministic: bool,
+    t0: Instant,
+) -> Result<UdzoCompressReport, String> {
+    if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed creating output dir {}: {e}", parent.display()))?;
-        
         }
     }
 
-    let raw_title = if cfg.volume_name.trim().is_empty() {
-        cfg.input
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("disk")
-            .to_string()
-    } else {
-        cfg.volume_name.trim().to_string()
-    };
-    let vol_title: String = raw_title.chars().take(27).collect();
+    let vol_title: String = volume_name.trim().chars().take(27).collect();
     let vol_title = if vol_title.is_empty() {
         "disk".to_string()
     } else {
         vol_title
     };
 
-    let in_file = File::open(&cfg.input)
-        .map_err(|e| format!("Failed opening {}: {e}", cfg.input.display()))?;
-    let raw_size = in_file
-        .metadata()
-        .map_err(|e| format!("Failed stat {}: {e}", cfg.input.display()))?
-        .len();
-
-    let padded_size = if raw_size == 0 {
-        ISO_SECTOR_SIZE as u64
-    } else {
-        raw_size.div_ceil(ISO_SECTOR_SIZE as u64) * ISO_SECTOR_SIZE as u64
-    };
-    let total_iso_sectors = (padded_size / ISO_SECTOR_SIZE as u64) as usize;
+    let total_iso_sectors = source.total_iso_sectors().max(1);
+    let padded_size = (total_iso_sectors as u64) * (ISO_SECTOR_SIZE as u64);
     let total_udif_sectors = (total_iso_sectors as u64) * ISO_TO_UDIF_SECTORS;
 
-    // Memory-map input file on native hosts; read into Vec on wasm32-wasip1
-    #[cfg(not(target_arch = "wasm32"))]
-    let mmap_opt = if raw_size > 0 {
-        Some(
-            unsafe { Mmap::map(&in_file) }
-                .map_err(|e| format!("Failed mmap {}: {e}", cfg.input.display()))?,
-        )
-    } else {
-        None
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    let raw_slice: &[u8] = mmap_opt.as_deref().unwrap_or(&[]);
-
-    #[cfg(target_arch = "wasm32")]
-    let raw_vec: Vec<u8> = if raw_size > 0 {
-        drop(in_file);
-        fs::read(&cfg.input)
-            .map_err(|e| format!("Failed reading {}: {e}", cfg.input.display()))?
-    } else {
-        Vec::new()
-    };
-    #[cfg(target_arch = "wasm32")]
-    let raw_slice: &[u8] = &raw_vec;
-
-    // Local 8 MiB worker-stack rayon pool for musl / HarmonyOS stack safety
     #[cfg(not(target_arch = "wasm32"))]
     let local_pool = build_rayon_pool(None).ok();
 
-    // Step 1: Zero-sector detection across all ISO sectors
-    let detect_zeros = || -> Vec<bool> {
+    let detect_zeros = || -> Result<Vec<bool>, String> {
         #[cfg(not(target_arch = "wasm32"))]
         let sec_iter = (0..total_iso_sectors).into_par_iter();
         #[cfg(target_arch = "wasm32")]
         let sec_iter = 0..total_iso_sectors;
-        sec_iter
-            .map(|sec_idx| {
-                let start = sec_idx * ISO_SECTOR_SIZE;
-                if start >= raw_slice.len() {
-                    true
-                } else {
-                    let end = (start + ISO_SECTOR_SIZE).min(raw_slice.len());
-                    is_all_zero(&raw_slice[start..end])
-                }
-            })
-            .collect()
+        sec_iter.map(|sec_idx| source.is_sector_zero(sec_idx)).collect()
     };
     #[cfg(not(target_arch = "wasm32"))]
     let zero_flags: Vec<bool> = match local_pool {
-        Some(ref pool) => pool.install(detect_zeros),
-        None => detect_zeros(),
+        Some(ref pool) => pool.install(detect_zeros)?,
+        None => detect_zeros()?,
     };
     #[cfg(target_arch = "wasm32")]
-    let zero_flags: Vec<bool> = detect_zeros();
+    let zero_flags: Vec<bool> = detect_zeros()?;
 
-    // Step 2: Partition into exact same sparse zero runs (>= 32 KiB) & <= 1 MiB zlib runs as Python
     let mut planned: Vec<PlannedRun> = Vec::with_capacity(total_iso_sectors / 256 + 16);
     let mut buf_start_iso: Option<usize> = None;
     let mut buf_count_iso: usize = 0;
@@ -400,7 +390,6 @@ pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport,
                     start_iso: st,
                     count_iso: *b_cnt,
                 });
-            
             }
         }
         *b_start = None;
@@ -474,7 +463,6 @@ pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport,
     }
     flush_buf(&mut planned, &mut buf_start_iso, &mut buf_count_iso);
 
-    // Ensure non-empty DataFork even for all-zero input images without exceeding mish.max_chunk_sectors
     let has_any_zlib = planned
         .iter()
         .any(|r| matches!(r, PlannedRun::Zlib { .. }));
@@ -482,7 +470,8 @@ pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport,
         if let PlannedRun::Zero {
             start_iso,
             count_iso,
-        } = planned[0] {
+        } = planned[0]
+        {
             let first_zlib = count_iso.min(DEFAULT_CHUNK_ISO_SECTORS);
             planned[0] = PlannedRun::Zlib {
                 start_iso,
@@ -497,13 +486,11 @@ pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport,
                     },
                 );
             }
-        
         }
     }
 
-    let level = Compression::new(cfg.compression_level.clamp(1, 9));
+    let level = Compression::new(compression_level.clamp(1, 9));
 
-    // Step 3: Parallel zlib compression & CRC-32 across all CPU cores!
     struct EncodedRun {
         is_zero: bool,
         udif_start: u64,
@@ -536,34 +523,18 @@ pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport,
                     start_iso,
                     count_iso,
                 } => {
-                    let byte_start = start_iso * ISO_SECTOR_SIZE;
                     let byte_len = count_iso * ISO_SECTOR_SIZE;
+                    let mut raw_buf = vec![0u8; byte_len];
+                    source.read_iso_range(start_iso, count_iso, &mut raw_buf)?;
+
                     let mut raw_crc = Crc32Hasher::new();
+                    raw_crc.update(&raw_buf);
+
                     let mut encoder =
                         ZlibEncoder::new(Vec::with_capacity(byte_len / 2 + 64), level);
-
-                    let avail_start = byte_start.min(raw_slice.len());
-                    let avail_end = (byte_start + byte_len).min(raw_slice.len());
-                    let real_part = &raw_slice[avail_start..avail_end];
-                    if !real_part.is_empty() {
-                        raw_crc.update(real_part);
-                        encoder
-                            .write_all(real_part)
-                            .map_err(|e| format!("zlib write error: {e}"))?;
-                    }
-                    let pad_rem = byte_len - real_part.len();
-                    if pad_rem > 0 {
-                        static ZEROS: [u8; 4096] = [0u8; 4096];
-                        let mut rem = pad_rem;
-                        while rem > 0 {
-                            let step = rem.min(ZEROS.len());
-                            raw_crc.update(&ZEROS[..step]);
-                            encoder
-                                .write_all(&ZEROS[..step])
-                                .map_err(|e| format!("zlib pad write error: {e}"))?;
-                            rem -= step;
-                        }
-                    }
+                    encoder
+                        .write_all(&raw_buf)
+                        .map_err(|e| format!("zlib write error: {e}"))?;
                     let compressed = encoder
                         .finish()
                         .map_err(|e| format!("zlib finish error: {e}"))?;
@@ -589,9 +560,8 @@ pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport,
     #[cfg(target_arch = "wasm32")]
     let encoded: Vec<EncodedRun> = encode_runs()?;
 
-    // Step 4: Combine CRCs and stream compressed data fork + XML mish plist + koly v4 trailer
-    let out_file = File::create(&cfg.output)
-        .map_err(|e| format!("Failed creating {}: {e}", cfg.output.display()))?;
+    let out_file =
+        File::create(output).map_err(|e| format!("Failed creating {}: {e}", output.display()))?;
     let mut writer = BufWriter::with_capacity(1024 * 1024, out_file);
 
     let mut total_uncomp_crc = Crc32Hasher::new();
@@ -620,7 +590,7 @@ pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport,
             sha256.update(&comp_bytes);
             writer
                 .write_all(&comp_bytes)
-                .map_err(|e| format!("Write error on {}: {e}", cfg.output.display()))?;
+                .map_err(|e| format!("Write error on {}: {e}", output.display()))?;
             let clen = comp_bytes.len() as u64;
             mish_runs.push((
                 BLKX_ZLIB,
@@ -664,7 +634,7 @@ pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport,
         xml_length,
         master_crc32,
         total_udif_sectors,
-        deterministic_or_time_uuid(cfg.deterministic),
+        deterministic_or_time_uuid(deterministic),
     );
     sha256.update(koly);
     writer
@@ -672,7 +642,7 @@ pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport,
         .map_err(|e| format!("Failed writing koly trailer: {e}"))?;
     writer
         .flush()
-        .map_err(|e| format!("Failed flushing {}: {e}", cfg.output.display()))?;
+        .map_err(|e| format!("Failed flushing {}: {e}", output.display()))?;
 
     let output_bytes = data_fork_offset + xml_length + KOLY_SIZE as u64;
     let digest = sha256.finalize();
@@ -684,9 +654,9 @@ pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport,
 
     Ok(UdzoCompressReport {
         ok: true,
-        input: cfg.input.to_string_lossy().into_owned(),
-        output: cfg.output.to_string_lossy().into_owned(),
-        input_bytes: raw_size,
+        input: input_label.to_string(),
+        output: output.to_string_lossy().into_owned(),
+        input_bytes,
         padded_bytes: padded_size,
         output_bytes,
         total_udif_sectors,
@@ -701,6 +671,78 @@ pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport,
     })
 }
 
+pub fn run_udzo_compress(cfg: &UdzoCompressConfig) -> Result<UdzoCompressReport, String> {
+    let t0 = Instant::now();
+    if !cfg.input.is_file() {
+        return Err(format!(
+            "Input raw disk image does not exist: {}",
+            cfg.input.display()
+        ));
+    }
+
+    let raw_title = if cfg.volume_name.trim().is_empty() {
+        cfg.input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("disk")
+            .to_string()
+    } else {
+        cfg.volume_name.trim().to_string()
+    };
+
+    let in_file = File::open(&cfg.input)
+        .map_err(|e| format!("Failed opening {}: {e}", cfg.input.display()))?;
+    let raw_size = in_file
+        .metadata()
+        .map_err(|e| format!("Failed stat {}: {e}", cfg.input.display()))?
+        .len();
+
+    let padded_size = if raw_size == 0 {
+        ISO_SECTOR_SIZE as u64
+    } else {
+        raw_size.div_ceil(ISO_SECTOR_SIZE as u64) * ISO_SECTOR_SIZE as u64
+    };
+    let total_iso_sectors = (padded_size / ISO_SECTOR_SIZE as u64) as usize;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let mmap_opt = if raw_size > 0 {
+        Some(
+            unsafe { Mmap::map(&in_file) }
+                .map_err(|e| format!("Failed mmap {}: {e}", cfg.input.display()))?,
+        )
+    } else {
+        None
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let raw_slice: &[u8] = mmap_opt.as_deref().unwrap_or(&[]);
+
+    #[cfg(target_arch = "wasm32")]
+    let raw_vec: Vec<u8> = if raw_size > 0 {
+        drop(in_file);
+        fs::read(&cfg.input)
+            .map_err(|e| format!("Failed reading {}: {e}", cfg.input.display()))?
+    } else {
+        Vec::new()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let raw_slice: &[u8] = &raw_vec;
+
+    let src = SliceSectorSource {
+        raw: raw_slice,
+        total_iso_sectors,
+    };
+    compress_sector_source_to_udzo(
+        &src,
+        &cfg.input.to_string_lossy(),
+        raw_size,
+        &cfg.output,
+        &raw_title,
+        cfg.compression_level,
+        cfg.deterministic,
+        t0,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -713,10 +755,6 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
-        // Build a ~2.5 MiB raw image:
-        // - 32 KiB zero prefix (16 ISO sectors -> sparse zero run!)
-        // - 1.5 MiB patterned non-zero payload (splits across 2 zlib chunks!)
-        // - 64 KiB zero tail (32 ISO sectors -> sparse zero run!)
         let mut raw = vec![0; 16 * ISO_SECTOR_SIZE];
         for i in 0..(768 * ISO_SECTOR_SIZE) {
             raw.push(((i * 31 + 17) & 0xFF) as u8);
@@ -763,11 +801,11 @@ mod tests {
         assert_eq!(xml_off, df_len);
         assert_eq!(sec_cnt * UDIF_SECTOR_SIZE, raw.len() as u64);
 
-        let xml_str = std::str::from_utf8(&dmg[xml_off as usize..(xml_off + xml_len) as usize]).unwrap();
+        let xml_str =
+            std::str::from_utf8(&dmg[xml_off as usize..(xml_off + xml_len) as usize]).unwrap();
         assert!(xml_str.contains("<plist version=\"1.0\">"));
         assert!(xml_str.contains("DemoApp (ISO9660 : 0)"));
 
-        // Verify zlib decompression of first compressed run matches bytes 32KiB..1MiB+32KiB
         let mut dec = ZlibDecoder::new(&dmg[..df_len as usize]);
         let mut first_chunk = Vec::new();
         dec.read_to_end(&mut first_chunk).unwrap();
@@ -804,7 +842,6 @@ mod tests {
         assert_eq!(rep.zlib_chunks, 1);
         assert_eq!(rep.zero_chunks, 0);
 
-        // > 1 MiB all-zero image (2.5 MiB = 1280 ISO sectors): first 1 MiB zlib, remainder zero-fill
         let big_in = tmp.join("zeros_2_5mib.img");
         let big_out = tmp.join("zeros_2_5mib.dmg");
         fs::write(&big_in, vec![0u8; 1280 * ISO_SECTOR_SIZE]).unwrap();

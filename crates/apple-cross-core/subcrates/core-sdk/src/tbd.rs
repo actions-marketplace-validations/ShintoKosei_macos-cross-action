@@ -639,7 +639,15 @@ fn expand_tbd_json(val: Value) -> Value {
 fn expand_tbd_yaml(content: &str) -> String {
     let lines: Vec<&str> = content.lines().collect();
     let total = lines.len();
-    let mut out: Vec<String> = Vec::with_capacity(total + 32);
+    let mut res = String::with_capacity(content.len() + 512);
+    let mut first_line = true;
+    let mut push_ln = |s: &str| {
+        if !first_line {
+            res.push('\n');
+        }
+        first_line = false;
+        res.push_str(s);
+    };
     let mut idx = 0;
 
     while idx < total {
@@ -666,20 +674,21 @@ fn expand_tbd_yaml(content: &str) -> String {
                     .filter(|t| !t.is_empty())
                     .collect();
                 let expanded = expand_target_tokens(&tokens);
-                out.push(format!("{lead}{key_part}[ {} ]{after}", expanded.join(", ")));
+                let formatted = format!("{lead}{key_part}[ {} ]{after}", expanded.join(", "));
+                push_ln(&formatted);
                 idx = end_idx + 1;
                 continue;
             }
         }
 
         if let Some((sec_indent, _key)) = parse_block_section_header(line) {
-            out.push(line.to_string());
+            push_ln(line);
             let mut j = idx + 1;
             let mut block_items: Vec<(String, String, String)> = Vec::new();
             while j < total {
                 let nxt = lines[j];
                 if nxt.trim().is_empty() {
-                    out.push(nxt.to_string());
+                    push_ln(nxt);
                     j += 1;
                     continue;
                 }
@@ -690,10 +699,9 @@ fn expand_tbd_yaml(content: &str) -> String {
                             quote.to_string(),
                             tok.to_string(),
                         ));
-                        out.push(nxt.to_string());
+                        push_ln(nxt);
                         j += 1;
                         continue;
-                    
                     }
                 }
                 break;
@@ -705,18 +713,18 @@ fn expand_tbd_yaml(content: &str) -> String {
                     block_items.iter().map(|(_, _, t)| t.clone()).collect();
                 let expanded = expand_target_tokens(&orig_tokens);
                 for extra in &expanded[orig_tokens.len()..] {
-                    out.push(format!("{item_indent}- {quote}{extra}{quote}"));
+                    let formatted = format!("{item_indent}- {quote}{extra}{quote}");
+                    push_ln(&formatted);
                 }
             }
             idx = j;
             continue;
         }
 
-        out.push(line.to_string());
+        push_ln(line);
         idx += 1;
     }
 
-    let mut res = out.join("\n");
     if content.ends_with('\n') {
         res.push('\n');
     }
@@ -732,7 +740,7 @@ pub fn rewrite_tbd_for_ios(content: &str) -> String {
     if cleaned.trim_start().starts_with('{') {
         if let Ok(parsed) = serde_json::from_str::<Value>(&cleaned) {
             let expanded = expand_tbd_json(parsed);
-            if let Ok(mut s) = serde_json::to_string_pretty(&expanded) {
+            if let Ok(mut s) = serde_json::to_string(&expanded) {
                 s.push('\n');
                 return s;
             }

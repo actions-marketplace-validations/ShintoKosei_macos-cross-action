@@ -650,6 +650,9 @@ def test_ashell_relay_client_proxy_bypass_sni_xcwd_and_413_spill(
     captured_sni: list[str] = []
 
     class _FakeCtx:
+        verify_mode = ssl.CERT_NONE
+        check_hostname = False
+
         def wrap_socket(self, sock: Any, *, server_hostname: str = "") -> Any:
             captured_sni.append(server_hostname)
             return sock

@@ -2,7 +2,7 @@
 //! Shared Apple platform specifications, F25 macOS-only framework lists,
 //! and clean-room compatibility stubs.
 
-pub const ENGINE_VERSION: &str = "2.0.1";
+pub const ENGINE_VERSION: &str = "2.1.0";
 pub const SYNTHESIS_SCHEMA_VERSION: u32 = 40;
 pub const SYNTH_MARKER_NAME: &str = ".macos-cross-ios-synth-v1";
 

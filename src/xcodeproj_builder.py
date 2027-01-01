@@ -2080,16 +2080,95 @@ def _compile_mixed_and_swift(
 
     obj_files: list[Path] = []
     if c_files or cxx_files:
-        for idx, src in enumerate([*c_files, *cxx_files]):
+        import concurrent.futures
+        import src.common as _common_mod
+        from src.rust_core import plan_and_compile_auto_pch, run_rust_gpu_mega_compile
+
+        all_c_srcs = [*c_files, *cxx_files]
+        per_unit_plan: list[tuple[int, Path, str, list[str], Path]] = []
+        for idx, src in enumerate(all_c_srcs):
             compiler = clang_cxx if src.suffix.lower() in _CXX_EXTS else clang_c
             if not compiler:
                 raise XcodeprojBuildError(f"Missing C/ObjC cross-compiler for {src.name}")
             obj_out = obj_dir / f"{idx}-{src.stem}.o"
-            cmd = [compiler, "-O2", *([] if src.suffix.lower() == ".s" else ["-fobjc-arc"]), f"-I{project_root}", f"-I{src.parent}", "-c", str(src), "-o", str(obj_out)]
+            flags = ["-O2", *([] if src.suffix.lower() in (".s", ".c") else ["-fobjc-arc"]), f"-I{project_root}", f"-I{src.parent}"]
             if src.suffix.lower() in _CXX_EXTS:
-                cmd.append("-std=c++20")
-            run_cmd(cmd)
-            obj_files.append(obj_out)
+                flags.append("-std=c++20")
+            per_unit_plan.append((idx, src, compiler, flags, obj_out))
+
+        max_cc_workers = min(8, os.cpu_count() or 4)
+        enable_auto_pch = (run_cmd is _common_mod.run_cmd) or (os.environ.get("APPLE_CROSS_FORCE_AUTO_PCH") == "1")
+        gpu_done_indices: set[int] = set()
+        if (
+            enable_auto_pch
+            and eff_arch == "arm64"
+            and os.environ.get("APPLE_CROSS_DISABLE_GPU_CC", "").strip() != "1"
+        ):
+            c_mega_items = [it for it in per_unit_plan if it[1].suffix.lower() == ".c"]
+            if c_mega_items:
+                mega_tus = [
+                    {
+                        "input": str(u_src),
+                        "output": str(u_out),
+                        "include_dirs": [f[2:] for f in u_flags if f.startswith("-I") and len(f) > 2],
+                        "defines": [f[2:] for f in u_flags if f.startswith("-D") and len(f) > 2],
+                    }
+                    for (_, u_src, _, u_flags, u_out) in c_mega_items
+                ]
+                mega_rep = run_rust_gpu_mega_compile(
+                    {
+                        "platform": platform,
+                        "deployment_target": eff_deploy,
+                        "gpu_backend": os.environ.get("APPLE_CROSS_GPU_BACKEND", "auto"),
+                        "tus": mega_tus,
+                    },
+                    work_dir=obj_dir,
+                    allow_partial=True,
+                )
+                if isinstance(mega_rep, dict):
+                    failed_local = {
+                        int(pair[0])
+                        for pair in mega_rep.get("failed_tus", ())
+                        if isinstance(pair, (list, tuple)) and pair
+                    }
+                    for local_i, (u_idx, _, _, _, u_out) in enumerate(c_mega_items):
+                        if local_i not in failed_local and u_out.is_file() and u_out.stat().st_size > 0:
+                            gpu_done_indices.add(u_idx)
+
+        remaining_plan = [it for it in per_unit_plan if it[0] not in gpu_done_indices]
+        unit_specs: list[dict[str, object]] = [
+            {"id": f"xc_{it[0]}", "source": str(it[1]), "compiler": it[2], "args": it[3]}
+            for it in remaining_plan
+            if it[1].suffix.lower() != ".s"
+        ]
+        pch_map = plan_and_compile_auto_pch(
+            unit_specs,
+            pch_dir=obj_dir / ".auto-pch",
+            compile_runner=run_cmd,
+            max_workers=max_cc_workers,
+            enabled=enable_auto_pch,
+        )
+
+        def _compile_xc_unit(item: tuple[int, Path, str, list[str], Path]) -> Path:
+            u_idx, u_src, u_comp, u_flags, u_out = item
+            pch_file = pch_map.get(f"xc_{u_idx}")
+            base_cmd = [u_comp, *u_flags, "-c", str(u_src), "-o", str(u_out)]
+            if pch_file:
+                try:
+                    run_cmd([u_comp, *u_flags, "-include-pch", pch_file, "-c", str(u_src), "-o", str(u_out)])
+                    return u_out
+                except Exception:
+                    pass
+            run_cmd(base_cmd)
+            return u_out
+
+        if len(remaining_plan) <= 1 or not enable_auto_pch:
+            for item in remaining_plan:
+                _compile_xc_unit(item)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_cc_workers) as pool:
+                list(pool.map(_compile_xc_unit, remaining_plan))
+        obj_files.extend(it[4] for it in per_unit_plan)
 
     framework_names: list[str] = []
     framework_dirs: list[Path] = []
@@ -2616,6 +2695,8 @@ def _process_target_assets_and_codegen(
             res_stage,
             codegen_dir=codegen_dir,
             include_dirs=[project_root],
+            platform=platform,
+            deployment_target="14.0" if platform == "macos" else "16.0",
         )
         if m_res.get("shim_objc_path"):
             generated_sources.append(Path(m_res["shim_objc_path"]))

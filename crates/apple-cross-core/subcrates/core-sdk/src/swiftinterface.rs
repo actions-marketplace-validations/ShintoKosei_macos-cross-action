@@ -1394,10 +1394,10 @@ pub fn rewrite_swiftinterface_for_ios(
     avail_os: &str,
     fw_stem: &str,
 ) -> String {
-    let normalized = if content.contains('\r') {
-        content.replace("\r\n", "\n").replace('\r', "\n")
+    let normalized: std::borrow::Cow<'_, str> = if memchr::memchr(b'\r', content.as_bytes()).is_some() {
+        std::borrow::Cow::Owned(content.replace("\r\n", "\n").replace('\r', "\n"))
     } else {
-        content.to_string()
+        std::borrow::Cow::Borrowed(content)
     };
 
     let env_suffix = if simulator { "-simulator" } else { "" };
@@ -1412,14 +1412,27 @@ pub fn rewrite_swiftinterface_for_ios(
         _ => (13, 0, 0),
     };
 
-    let mut out_lines: Vec<String> = Vec::with_capacity(normalized.lines().count() + 16);
+    let approx_lines = memchr::memchr_iter(b'\n', normalized.as_bytes()).count() + 17;
+    let mut out_lines: Vec<String> = Vec::with_capacity(approx_lines);
     let mut skip_ext = false;
     let mut skip_brace_depth: i32 = 0;
 
+    #[inline]
+    fn brace_delta_fast(bytes: &[u8]) -> i32 {
+        let mut d = 0i32;
+        for pos in memchr::memchr2_iter(b'{', b'}', bytes) {
+            if bytes[pos] == b'{' {
+                d += 1;
+            } else {
+                d -= 1;
+            }
+        }
+        d
+    }
+
     for line in normalized.lines() {
         if skip_ext {
-            skip_brace_depth += line.bytes().filter(|&b| b == b'{').count() as i32
-                - line.bytes().filter(|&b| b == b'}').count() as i32;
+            skip_brace_depth += brace_delta_fast(line.as_bytes());
             if skip_brace_depth <= 0 {
                 skip_ext = false;
             }
@@ -1428,8 +1441,7 @@ pub fn rewrite_swiftinterface_for_ios(
 
         if is_skipped_extension_header(line, llvm_sys) {
             pop_preceding_attrs(&mut out_lines);
-            skip_brace_depth = line.bytes().filter(|&b| b == b'{').count() as i32
-                - line.bytes().filter(|&b| b == b'}').count() as i32;
+            skip_brace_depth = brace_delta_fast(line.as_bytes());
             if skip_brace_depth > 0 {
                 skip_ext = true;
             }
@@ -1475,11 +1487,14 @@ pub fn rewrite_swiftinterface_for_ios(
 
     out_lines = strip_swiftui_wrapper_macros(out_lines);
 
-    if matches!(llvm_sys, "watchos" | "tvos" | "xros") {
-        out_lines = out_lines
-            .into_iter()
-            .map(|ln| strip_back_deployed(&ln))
-            .collect();
+    if matches!(llvm_sys, "watchos" | "tvos" | "xros")
+        && memchr::memmem::find(normalized.as_bytes(), b"@backDeployed").is_some()
+    {
+        for ln in &mut out_lines {
+            if ln.contains("@backDeployed") {
+                *ln = strip_back_deployed(ln);
+            }
+        }
     }
 
     if llvm_sys == "watchos" && fw_stem == "SwiftUI" {
@@ -1619,6 +1634,79 @@ fn collapse_watchos_nav_bar_getter(input: &str) -> String {
         return input.to_string();
     }
     out.push_str(&input[last..]);
+    out
+}
+
+/// Ultra-fast (< 0.05ms) slice/simulator target splice over an already-rewritten canonical
+/// `(llvm_sys, avail_os, os_ver, fw_stem)` `.swiftinterface` body.
+/// Because `out_arch` and `simulator` ONLY affect `// swift-module-flags*` lines, this avoids
+/// re-running all 7 multi-hundred-thousand-line AST/availability passes 4x across arm64/arm64e/sim.
+pub fn retarget_swiftinterface_flags_only(
+    canonical_body: &str,
+    out_arch: &str,
+    ios_version: &str,
+    simulator: bool,
+    min_ios_version: &str,
+    llvm_sys: &str,
+) -> String {
+    let env_suffix = if simulator { "-simulator" } else { "" };
+    let fallback_ver = if ios_version.is_empty() {
+        min_ios_version
+    } else {
+        ios_version
+    };
+    let min_floor = match llvm_sys {
+        "xros" => (1, 0, 0),
+        "watchos" => (9, 0, 0),
+        _ => (13, 0, 0),
+    };
+
+    let bytes = canonical_body.as_bytes();
+    if memchr::memmem::find(bytes, b"swift-module-flags").is_none() {
+        return canonical_body.to_string();
+    }
+
+    let mut out = String::with_capacity(canonical_body.len() + 64);
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let line_end = match memchr::memchr(b'\n', &bytes[pos..]) {
+            Some(rel) => pos + rel,
+            None => bytes.len(),
+        };
+        let line = &canonical_body[pos..line_end];
+        if memchr::memmem::find(line.as_bytes(), b"swift-module-flags").is_some() {
+            if let Some((prefix, flags_raw)) = parse_swift_flags_line(line) {
+                let (mut flags, count) = rewrite_target_in_flags(
+                    flags_raw,
+                    out_arch,
+                    llvm_sys,
+                    fallback_ver,
+                    env_suffix,
+                    min_floor,
+                );
+                if count == 0 && !prefix.contains("-ignorable") {
+                    flags =
+                        format!(" -target {out_arch}-apple-{llvm_sys}{fallback_ver}{env_suffix}{flags}");
+                }
+                flags = strip_flag_with_arg(&flags, "-target-arch-variant");
+                flags = strip_flag_with_arg(&flags, "-target-variant");
+                flags = sanitize_swift_module_flags(&flags);
+                flags = strip_iossupport_and_flatten_versions(&flags);
+                out.push_str(prefix);
+                out.push_str(&flags);
+            } else {
+                out.push_str(line);
+            }
+        } else {
+            out.push_str(line);
+        }
+        if line_end < bytes.len() {
+            out.push('\n');
+            pos = line_end + 1;
+        } else {
+            break;
+        }
+    }
     out
 }
 

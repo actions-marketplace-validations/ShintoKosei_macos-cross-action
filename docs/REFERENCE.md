@@ -50,7 +50,7 @@ All actions run on **`runs.using: "node24"`** with **zero npm dependencies** and
 - **Setup Outputs**: `sdk-path`, `clang-rt-path`, `cmake-toolchain-{arm64,x64,ios-arm64}`, `meson-cross-{arm64,x64,ios-arm64}`, `rcodesign-path`, `dmg-path`, `nsh-path`, `codesign-shim-path`, `ios-sdk-path`, `ios-simulator-sdk-path`, `clang-rt-ios-path`, `watchos-sdk-path`, `tvos-sdk-path`, `visionos-sdk-path`.
 - **Key Environment Exports & Controls**:
   - `ZIG_MACOS_SDK_ARGS` / `ZIG_IOS_SDK_ARGS` (legacy glued form) and `ZIG_CC_MACOS_SDK_ARGS` / `ZIG_CC_IOS_SDK_ARGS` (space-separated `-iframework <dir> -F <dir> -L <dir>` for Zig `0.14` `zig cc`).
-  - `APPLE_CROSS_DISABLE_RUST_CORE=1`: Force 100% pure-Python implementation across all modules.
+  - `APPLE_CROSS_AUTO_PCH=0`: Disable Wave-0 Automatic Multi-PCH header closure clustering (enabled by default).
   - `APPLE_CROSS_FLAT_SDK=1`: Force zero-symlink flattened SDK materialization (default on Windows NTFS).
   - `APPLE_CROSS_SYNTH_WORKERS=<N>`: Override multi-SDK synthesis worker count.
   - `APPLE_CROSS_HARMONYOS=1` / `APPLE_CROSS_ASHELL=1` / `ASHELL_WASI_ENGINE=wasmkit` / `APPLE_CROSS_HOST_OVERRIDE=<host>`: Explicit host/runtime controls for HarmonyOS 7 and iOS/iPadOS `a-Shell`.
@@ -127,7 +127,7 @@ All actions run on **`runs.using: "node24"`** with **zero npm dependencies** and
 
 ### 3.2 `apple-cross-core` Three-Target Build & CLI Subcommands (`rustc >= 1.85.0`, Zero C Deps)
 
-All flags below are verified directly against `crates/apple-cross-core/src/main.rs` (`14` functional subcommands + `codesign-adhoc` alias + `version`; 5-member workspace with `default-members` and `.cargo/config.toml` `+simd128`):
+All flags below are verified directly against `crates/apple-cross-core/src/main.rs`, `crates/apple-cross-core/src/bundle_pipeline.rs`, `crates/apple-cross-core/subcrates/core-sdk/src/auto_pch.rs`, `crates/apple-cross-core/subcrates/core-sdk/src/gpu_cc.rs`, `crates/apple-cross-core/subcrates/core-macho/src/gpu_runtime.rs`, `crates/apple-cross-core/subcrates/core-macho/src/gpu_kernels.rs`, and `crates/apple-cross-core/subcrates/core-archive/src/dmg_pack.rs` (`22` functional subcommands + `codesign-adhoc` alias + `version`; 5-member workspace with `default-members` and `.cargo/config.toml` `+simd128`):
 
 ```bash
 # 1. Native host build (Linux / Windows Native & WSL2 / Android Termux / HarmonyOS 7)
@@ -149,7 +149,15 @@ apple-cross-core synth-sdks --macos-sdk <MacOSX.sdk> --output-dir <out_dir> [--p
 apple-cross-core driver <stem> [--config <json>] -- <args...>
 apple-cross-core macho-align [--check-only] <path...>
 apple-cross-core macho-verify [--require-codesign|--no-require-codesign] [--strict-codesign] [--arch <csv>] [--platform <csv>] [--require-authentic-ui --ui-stack <stack>] <path...>
-apple-cross-core codesign <target_path> [--identifier <id>] [--entitlements-xml-file <plist>] [--hardened-runtime] [--deep]
+apple-cross-core codesign <target_path> [--identifier <id>] [--entitlements-xml-file <plist>] [--ext-entitlements <name.appex=plist>] [--hardened-runtime] [--deep]
+apple-cross-core plan-pch --spec <plan-pch.json | ->
+apple-cross-core dmg-pack --app-bundle <App.app> --output <out.dmg> [--volume-name <name>] [--level 6] [--threads <n>]
+apple-cross-core bundle-pipeline --spec <bundle-pipeline.json | -> [--threads <n>]
+apple-cross-core gpu-probe [--gpu-backend auto|cuda|vulkan|cpu]
+apple-cross-core gpu-bench [--gpu-backend auto|cuda|vulkan|cpu] [--tu-count 64] [--macho-mb 16]
+apple-cross-core gpu-compile --input <src.c|src.m> --output <out.o> [--platform macos|ios|tvos|watchos|xros] [--deployment-target 16.0] [--gpu-backend auto|cuda|vulkan|cpu]
+apple-cross-core gpu-swift-scan --inputs <dir_or_swift_files> [--gpu-backend auto|cuda|vulkan|cpu]
+apple-cross-core gpu-hybrid-compile --spec <hybrid-compile.json | -> [--threads <n>]
 apple-cross-core asc-jwt --key-id <KID> --issuer-id <ISS> (--private-key-file <AuthKey.p8> | --private-key-base64 <b64>) [--audience appstoreconnect-v1] [--ttl 1140]
 apple-cross-core udzo-compress --input <raw.iso> --output <out.dmg> [--volume-name <name>] [--level 6] [--threads <n>]
 apple-cross-core zip-pack --input <app_dir> --output <out.zip> [--prefix <pfx>] [--restore-framework-symlinks]
@@ -237,3 +245,11 @@ Designed specifically for iOS `ios_system` constraints (zero `os.fork`, zero `Pr
 | **Tier 2 (ASC API `.p8`)** | App Store Connect Key ID, Issuer UUID, `.p8` Private Key (`APPSTORE_*` aliases supported) | Pure-Rust ES256 JWT (`apple-cross-core asc-jwt`, zero `openssl`/`cryptography` C ext), zero-Keychain provisioning (`actions/provision@v2`), outer `.dmg` signing + resumable Apple Notarization (`notary-submission-id`), dual-channel `channels: "app-store,developer-id"`, concurrent chunked TestFlight/App Store uploads (`actions/upload-testflight@v2`, `v1/buildUploads` + `auto-build-number`), and unconditional `node24` overwrite-shredding (`actions/cleanup-guard@v2`) |
 
 > Every `APPSTORE_*` secret is masked via `::add-mask::`, passed via `0o700` dir + `0o600` `--p12-password-file` (never plaintext CLI args), and overwrite-shredded (cryptographic random pass + zero pass + `fsyncSync` + `ftruncateSync(0)` + `unlinkSync`) by `actions/cleanup-guard@v2` (`post-if: "always()"`), refusing to touch filesystem roots, `$HOME`, `$GITHUB_WORKSPACE`, ancestor directories, or `$RUNNER_TEMP`.
+
+### Whole-Project Mega-Batch GPU Compiler, GPU Mach-O Prelinker, Warm-VRAM Daemon & Shader Matrix (`v2.1.0`, `29` Subcommands)
+
+- `crates/apple-cross-core/subcrates/core-macho/src/gpu_kernels.rs` & `crates/apple-cross-core/subcrates/core-macho/src/gpu_runtime.rs`: 68-opcode Apple Silicon `arm64` parallel machine-code encoder + `gpu_macho_reloc_remap` relocation kernel (`PTX64 sm_75` + `SPIR-V 1.0`) backed by persistent pinned host memory (`cuMemHostAlloc`), 16 MiB VRAM arena, async `CUstream`, and mapped Vulkan `VkArena`.
+- `crates/apple-cross-core/subcrates/core-sdk/src/gpu_cc.rs` (`gpu-mega-compile`, `gpu-compile`, `gpu-hybrid-compile`, `gpu-bench`): Whole-Project 2-Dispatch Mega-Batch C99/ObjC -> `arm64` Mach-O `.o` compiler (`CType::FnPtr` function pointers, `float`/`double`/`CGFloat`, `union`, variadic ABI, compound literals, and non-fragile ObjC classes; opt-in via `APPLE_CROSS_GPU_CC=1` with per-TU Fail-Open fallback).
+- `crates/apple-cross-core/subcrates/core-macho/src/gpu_linker.rs` (`gpu-prelink --inputs a.o,b.o -o merged.o --gpu-backend auto [--daemon]`): 4-way byte-identical GPU parallel Mach-O `ld -r` sub-linker coalescing `.o`/`.a` archives, `__cstring` tail substrings, and C++20 `N_WEAK_DEF` weak symbols while preserving `MH_SUBSECTIONS_VIA_SYMBOLS` atom boundaries.
+- `crates/apple-cross-core/src/gpu_daemon.rs` (`gpu-daemon start|status|stop --gpu-backend auto`, `gpu-build-project --spec project.json --ab-compare`): Resident warm-VRAM & `256 MiB` header-tracked content-addressed RAM `.o` cache daemon over authenticated `127.0.0.1` loopback IPC (`APPLE_CROSS_GPU_DAEMON=1` / `--daemon`, `900s` default idle timeout) plus single-process whole-project GPU OFF vs GPU ON A/B benchmarking.
+- `crates/apple-cross-core/subcrates/core-sdk/src/shader_pipeline.rs` (`shader-compile`, `shader-matrix --run-self-test`): 6-chain graphics & compute shader pipeline across Linux, Windows Native, WSL2, Android Termux, HarmonyOS 7, and `📱 iOS/iPadOS a-Shell` (`glsl-to-spirv`, `hlsl-to-spirv`, `spirv-to-msl`, `msl-to-air`, `air-to-metallib`, `cuda-to-ptx`) with `is_authentic_air` anti-stub protection.

@@ -17,11 +17,11 @@ resolver = "3"
 
 [package]
 name = "apple-cross-core"
-version = "2.0.1"
+version = "2.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
-description = "High-performance pure-Rust core engine for Apple cross-compilation, SDK synthesis, Mach-O auditing, UDZO compression, and cache GC"
+description = "High-performance pure-Rust core engine for Apple cross-compilation, SDK synthesis, Auto-Multi-PCH, zero-fork bundle pipeline, Mach-O auditing, UDZO compression, and cache GC"
 
 [[bin]]
 name = "apple-cross-core"

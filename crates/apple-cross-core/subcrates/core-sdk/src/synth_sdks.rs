@@ -21,7 +21,8 @@ use core_macho::constants::{
     SYNTHESIS_SCHEMA_VERSION, SYNTH_MARKER_NAME, VISIONOS_REALITYVIEW_TBD_SYMBOLS,
     VISIONOS_SWIFTUI_TBD_SYMBOLS, VISIONOS_UIKIT_CLASSES,
 };
-use crate::swiftinterface::rewrite_swiftinterface_for_ios;
+use crate::swiftinterface::{retarget_swiftinterface_flags_only, rewrite_swiftinterface_for_ios};
+use std::sync::RwLock;
 use crate::tbd::{rewrite_private_framework_install_name, rewrite_tbd_for_ios};
 use aho_corasick::AhoCorasick;
 use memchr::memchr;
@@ -752,12 +753,26 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
     let swift_iter = unique_swiftifaces.into_par_iter();
     #[cfg(target_arch = "wasm32")]
     let swift_iter = unique_swiftifaces.into_iter();
-    let swiftinterface_cache: HashMap<PathBuf, Arc<String>> = swift_iter
+    let by_src_swift: HashMap<PathBuf, Arc<String>> = swift_iter
         .filter_map(|path| {
             let raw = read_text_lossy(&path).ok()?;
             Some((path, Arc::new(raw)))
         })
         .collect();
+    // Key swiftinterface_cache by SDK-relative path (`rel_p`) so every synthesized target SDK
+    // (`iPhoneOS.sdk`, `iPhoneSimulator.sdk`, etc.) hits in-memory `Arc<String>` with 0 disk re-reads!
+    let mut swiftinterface_cache: HashMap<PathBuf, Arc<String>> =
+        HashMap::with_capacity(by_src_swift.len() * 2);
+    for (rel_p, item) in &raw_map {
+        if let RawVirtualItem::File(src_p) = item {
+            if let Some(arc) = by_src_swift.get(src_p) {
+                swiftinterface_cache.insert(rel_p.clone(), Arc::clone(arc));
+            }
+        }
+    }
+    for (src_p, arc) in by_src_swift {
+        swiftinterface_cache.insert(src_p, arc);
+    }
 
     // Build header existence index once in memory for `_guard_missing_clt_framework_includes`!
     let mut known_fws: HashSet<String> = HashSet::new();
@@ -904,26 +919,165 @@ fn build_shared_source_index(macos_sdk: &Path, flat_mode: bool) -> Result<Shared
         })
         .collect();
 
-    let mut entries: Vec<(PathBuf, VirtualEntry)> = Vec::with_capacity(raw_map.len());
+    let mut raw_entries: Vec<(PathBuf, VirtualEntry)> = Vec::with_capacity(raw_map.len());
     for (rel, item) in raw_map {
         if let Some(patched) = guarded_headers.get(&rel) {
-            entries.push((rel, VirtualEntry::PatchedBytes(Arc::clone(patched))));
+            raw_entries.push((rel, VirtualEntry::PatchedBytes(Arc::clone(patched))));
             continue;
         }
         match item {
             RawVirtualItem::Tbd(p, pfw) => {
                 if let Some(bytes) = rewritten_tbds.get(&(p, pfw)) {
-                    entries.push((rel, VirtualEntry::TbdBytes(Arc::clone(bytes))));
+                    raw_entries.push((rel, VirtualEntry::TbdBytes(Arc::clone(bytes))));
                 }
             }
             RawVirtualItem::File(p) => {
-                entries.push((rel, VirtualEntry::FileLinkOrCopy(p)));
+                raw_entries.push((rel, VirtualEntry::FileLinkOrCopy(p)));
             }
             RawVirtualItem::IntraSymlink(target) => {
-                entries.push((rel, VirtualEntry::IntraSymlink(target)));
+                raw_entries.push((rel, VirtualEntry::IntraSymlink(target)));
             }
         }
     }
+
+    // Subtree VFS Coalescing (`!flat_mode`): collapse pure unmodified `Headers/` & `PrivateHeaders/`
+    // directories into a single directory symlink (just like `usr/include`), cutting ~14,000 per-SDK
+    // file symlinks + thousands of `mkdir` syscalls down to ~400 directory symlinks!
+    let mut entries: Vec<(PathBuf, VirtualEntry)> = if !flat_mode {
+        fn find_coalesceable_hdr_root(rel: &Path) -> Option<(PathBuf, PathBuf)> {
+            let comps: Vec<_> = rel.components().collect();
+            if comps.len() < 6 {
+                return None;
+            }
+            // Match System/Library/{Frameworks,PrivateFrameworks,SubFrameworks}/<Fw>.framework/[Versions/<V>/]{Headers,PrivateHeaders}/<rest...>
+            if comps[0].as_os_str() != "System" || comps[1].as_os_str() != "Library" {
+                return None;
+            }
+            let fw_comp = comps[3].as_os_str().to_str()?;
+            let fw_stem = fw_comp.strip_suffix(".framework")?;
+            // Skip frameworks whose headers or structure may be post-patched or umbrella-bridged
+            if matches!(
+                fw_stem,
+                "UIKit"
+                    | "UIKitCore"
+                    | "CoreMotion"
+                    | "AVKit"
+                    | "WatchConnectivity"
+                    | "WatchKit"
+                    | "OpenGLES"
+                    | "GLKit"
+                    | "DeviceDiscoveryUI"
+                    | "ApplicationServices"
+                    | "Carbon"
+                    | "CoreServices"
+                    | "Quartz"
+            ) || is_macos_only_framework(fw_stem)
+            {
+                return None;
+            }
+            for (idx, c) in comps.iter().enumerate().skip(4) {
+                let s = c.as_os_str().to_str()?;
+                if (s == "Headers" || s == "PrivateHeaders") && idx + 1 < comps.len() {
+                    let hdr_root: PathBuf = comps[..=idx].iter().map(|x| x.as_os_str()).collect();
+                    let sub_rel: PathBuf = comps[idx + 1..].iter().map(|x| x.as_os_str()).collect();
+                    return Some((hdr_root, sub_rel));
+                }
+            }
+            None
+        }
+
+        // Group indices by candidate `hdr_root`
+        let mut hdr_groups: HashMap<PathBuf, Vec<(usize, PathBuf)>> = HashMap::new();
+        for (idx, (rel, _)) in raw_entries.iter().enumerate() {
+            if let Some((hdr_root, sub_rel)) = find_coalesceable_hdr_root(rel) {
+                hdr_groups.entry(hdr_root).or_default().push((idx, sub_rel));
+            }
+        }
+
+        let mut coalesced_remove: HashSet<usize> = HashSet::new();
+        let mut coalesced_dirs: Vec<(PathBuf, VirtualEntry)> = Vec::new();
+
+        for (hdr_root, members) in hdr_groups {
+            if members.len() < 2 {
+                continue;
+            }
+            let mut common_src: Option<PathBuf> = None;
+            let mut all_pure = true;
+            for &(m_idx, ref sub_rel) in &members {
+                let VirtualEntry::FileLinkOrCopy(ref src_p) = raw_entries[m_idx].1 else {
+                    all_pure = false;
+                    break;
+                };
+                // Strip `sub_rel` components from the end of `src_p`
+                let sub_cnt = sub_rel.components().count();
+                let src_comps: Vec<_> = src_p.components().collect();
+                if src_comps.len() <= sub_cnt {
+                    all_pure = false;
+                    break;
+                }
+                let tail_matches = src_comps[src_comps.len() - sub_cnt..]
+                    .iter()
+                    .zip(sub_rel.components())
+                    .all(|(a, b)| a.as_os_str() == b.as_os_str());
+                if !tail_matches {
+                    all_pure = false;
+                    break;
+                }
+                let cand_base: PathBuf = src_comps[..src_comps.len() - sub_cnt]
+                    .iter()
+                    .collect();
+                match &common_src {
+                    None => common_src = Some(cand_base),
+                    Some(prev) if prev == &cand_base => {}
+                    Some(_) => {
+                        all_pure = false;
+                        break;
+                    }
+                }
+            }
+            if !all_pure {
+                continue;
+            }
+            let Some(src_dir) = common_src else {
+                continue;
+            };
+            // Confirm `src_dir` on disk has the exact same file/symlink leaf count (no extra files or broken symlinks)
+            let mut disk_leaves = 0usize;
+            let mut has_dir_symlink = false;
+            for ent in WalkDir::new(&src_dir).follow_links(false).into_iter().flatten() {
+                if ent.depth() == 0 {
+                    continue;
+                }
+                if ent.path_is_symlink() {
+                    if ent.path().is_dir() || !ent.path().exists() {
+                        has_dir_symlink = true;
+                        break;
+                    }
+                    disk_leaves += 1;
+                } else if ent.file_type().is_file() {
+                    disk_leaves += 1;
+                }
+            }
+            if !has_dir_symlink && disk_leaves == members.len() {
+                for &(m_idx, _) in &members {
+                    coalesced_remove.insert(m_idx);
+                }
+                coalesced_dirs.push((hdr_root, VirtualEntry::FileLinkOrCopy(src_dir)));
+            }
+        }
+
+        let mut out_vec: Vec<(PathBuf, VirtualEntry)> =
+            Vec::with_capacity(raw_entries.len() - coalesced_remove.len() + coalesced_dirs.len());
+        for (idx, item) in raw_entries.into_iter().enumerate() {
+            if !coalesced_remove.contains(&idx) {
+                out_vec.push(item);
+            }
+        }
+        out_vec.extend(coalesced_dirs);
+        out_vec
+    } else {
+        raw_entries
+    };
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     Ok(SharedSourceIndex {
@@ -1894,11 +2048,14 @@ fn framework_stem_for_path(swiftmod_dir: &Path) -> String {
     String::new()
 }
 
+type SwiftBodyCacheKey = (PathBuf, &'static str, &'static str, String, String);
+
 fn synthesize_swiftinterfaces_for_sdk(
     sdk_dir: &Path,
     spec: &PlatformSpec,
     os_ver: &str,
     cache: &HashMap<PathBuf, Arc<String>>,
+    body_cache: &RwLock<HashMap<SwiftBodyCacheKey, Arc<std::sync::OnceLock<String>>>>,
 ) -> u64 {
     let targets: Vec<(&str, String)> = if spec.is_sim {
         vec![
@@ -1985,8 +2142,10 @@ fn synthesize_swiftinterfaces_for_sdk(
     let sw_iter = swiftmods.iter();
     sw_iter.for_each(|(resolved_mod, fw_stem, in_usr_lib_swift)| {
         let allow_macos = *in_usr_lib_swift || !is_macos_only_framework(fw_stem);
-        // Read needed sources before writing/deleting leftovers
-        let mut to_write: Vec<(PathBuf, String)> = Vec::new();
+        // Read needed sources before writing/deleting leftovers (singleflight OnceLock eliminates
+        // thundering-herd duplicate AST passes between concurrent Device & Simulator SDK threads!)
+        let mut to_write: Vec<(PathBuf, Arc<std::sync::OnceLock<String>>, Option<String>)> =
+            Vec::with_capacity(targets.len());
         for (out_arch, out_name) in &targets {
             let Some(src) = pick_swiftinterface_source(resolved_mod, out_arch, allow_macos) else {
                 continue;
@@ -1994,28 +2153,81 @@ fn synthesize_swiftinterfaces_for_sdk(
             let Ok(resolved_src) = resolve_path_with_fallback(&src, None) else {
                 continue;
             };
-            let raw_text = if let Some(cached) = cache.get(&resolved_src) {
-                cached.as_str().to_string()
-            } else if let Ok(txt) = read_text_lossy(&resolved_src) {
-                txt
-            } else {
-                continue;
-            };
-            let rewritten = rewrite_swiftinterface_for_ios(
-                &raw_text,
-                out_arch,
-                os_ver,
-                spec.is_sim,
-                "13.0",
+            let rel_src = resolved_src
+                .strip_prefix(&sdk_root)
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|_| resolved_src.clone());
+            let key: SwiftBodyCacheKey = (
+                rel_src.clone(),
                 spec.llvm_sys,
                 spec.avail_os,
-                fw_stem,
+                os_ver.to_string(),
+                fw_stem.clone(),
             );
-            to_write.push((resolved_mod.join(out_name), rewritten));
+            let cell: Arc<std::sync::OnceLock<String>> = if let Some(existing) = body_cache
+                .read()
+                .ok()
+                .and_then(|g| g.get(&key).cloned())
+            {
+                existing
+            } else if let Ok(mut g) = body_cache.write() {
+                Arc::clone(g.entry(key).or_insert_with(|| Arc::new(std::sync::OnceLock::new())))
+            } else {
+                Arc::new(std::sync::OnceLock::new())
+            };
+
+            if cell.get().is_none() {
+                let owned_fallback;
+                let raw_opt: Option<&str> =
+                    if let Some(cached) = cache.get(&rel_src).or_else(|| cache.get(&resolved_src)) {
+                        Some(cached.as_str())
+                    } else if let Ok(txt) = read_text_lossy(&resolved_src) {
+                        owned_fallback = txt;
+                        Some(&owned_fallback)
+                    } else {
+                        None
+                    };
+                let Some(raw_ref) = raw_opt else {
+                    continue;
+                };
+                let _ = cell.get_or_init(|| {
+                    rewrite_swiftinterface_for_ios(
+                        raw_ref,
+                        "arm64",
+                        os_ver,
+                        false,
+                        "13.0",
+                        spec.llvm_sys,
+                        spec.avail_os,
+                        fw_stem,
+                    )
+                });
+            }
+            let Some(canonical_str) = cell.get() else {
+                continue;
+            };
+            let custom = if *out_arch == "arm64" && !spec.is_sim {
+                None
+            } else {
+                Some(retarget_swiftinterface_flags_only(
+                    canonical_str.as_str(),
+                    out_arch,
+                    os_ver,
+                    spec.is_sim,
+                    "13.0",
+                    spec.llvm_sys,
+                ))
+            };
+            to_write.push((resolved_mod.join(out_name), cell, custom));
         }
 
-        for (dst, body) in to_write {
-            if write_lf_text(&dst, &body).is_ok() {
+        for (dst, cell, custom) in to_write {
+            let body_str = match custom.as_deref() {
+                Some(s) => s,
+                None => cell.get().map(|s| s.as_str()).unwrap_or(""),
+            };
+            let _ = fs::remove_file(&dst);
+            if fs::write(&dst, body_str.as_bytes()).is_ok() {
                 written.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -2344,8 +2556,84 @@ fn deploy_for_spec(cfg: &SynthSdksConfig, spec: &PlatformSpec) -> String {
     }
 }
 
+fn ensure_shared_cas_pool(
+    root_dir: &Path,
+    index: &SharedSourceIndex,
+    flat_mode: bool,
+    force: bool,
+) -> Option<PathBuf> {
+    let pool_dir = root_dir.join(".sdk-shared-pool");
+    let marker = pool_dir.join(".apple_cross_pool_marker");
+    let flat_suffix = if flat_mode { "flat=1\n" } else { "" };
+    let expected = format!(
+        "schema={SYNTHESIS_SCHEMA_VERSION}\nsource={}\n{flat_suffix}",
+        index.macos_ver
+    );
+    if !force && fs::read_to_string(&marker).map(|s| s == expected).unwrap_or(false) {
+        return Some(pool_dir);
+    }
+    if pool_dir.exists() || fs::symlink_metadata(&pool_dir).is_ok() {
+        let _ = remove_path_any(&pool_dir);
+    }
+    if fs::create_dir_all(&pool_dir).is_err() {
+        return None;
+    }
+
+    let pool_items: Vec<&(PathBuf, VirtualEntry)> = index
+        .entries
+        .iter()
+        .filter(|(_, e)| matches!(e, VirtualEntry::TbdBytes(_) | VirtualEntry::PatchedBytes(_)))
+        .collect();
+
+    let mut parents: BTreeSet<PathBuf> = BTreeSet::new();
+    for (rel, _) in &pool_items {
+        if let Some(p) = rel.parent() {
+            if !p.as_os_str().is_empty() {
+                parents.insert(pool_dir.join(p));
+            }
+        }
+    }
+    let sorted_parents: Vec<PathBuf> = parents.into_iter().collect();
+    let mut leaf_dirs: Vec<&PathBuf> = Vec::with_capacity(sorted_parents.len());
+    for i in 0..sorted_parents.len() {
+        let is_anc =
+            (i + 1 < sorted_parents.len()) && sorted_parents[i + 1].starts_with(&sorted_parents[i]);
+        if !is_anc {
+            leaf_dirs.push(&sorted_parents[i]);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    leaf_dirs.par_iter().for_each(|d| {
+        let _ = fs::create_dir_all(d);
+    });
+    #[cfg(target_arch = "wasm32")]
+    leaf_dirs.iter().for_each(|d| {
+        let _ = fs::create_dir_all(d);
+    });
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let item_iter = pool_items.par_iter();
+    #[cfg(target_arch = "wasm32")]
+    let item_iter = pool_items.iter();
+    item_iter.for_each(|(rel, entry)| {
+        let dst = pool_dir.join(rel);
+        match entry {
+            VirtualEntry::TbdBytes(bytes) | VirtualEntry::PatchedBytes(bytes) => {
+                let _ = fs::write(&dst, bytes.as_slice());
+            }
+            _ => {}
+        }
+    });
+
+    let _ = write_lf_text(&marker, &expected);
+    Some(pool_dir)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn synthesize_one_sdk(
     index: &SharedSourceIndex,
+    shared_pool: Option<&Path>,
+    body_cache: &RwLock<HashMap<SwiftBodyCacheKey, Arc<std::sync::OnceLock<String>>>>,
     spec: &PlatformSpec,
     sdk_dir: &Path,
     deploy: &str,
@@ -2429,23 +2717,37 @@ fn synthesize_one_sdk(
         .filter(|(rel, _)| !should_skip_entry_for_platform(rel, spec))
         .collect();
 
-    let mut parent_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut parent_set: BTreeSet<PathBuf> = BTreeSet::new();
     for (rel, _) in &active {
         if let Some(p) = rel.parent() {
             if !p.as_os_str().is_empty() {
-                parent_dirs.insert(sdk_dir.join(p));
-            
+                parent_set.insert(sdk_dir.join(p));
             }
         }
     }
-    for dir in &parent_dirs {
-        let _ = fs::create_dir_all(dir);
+    // Keep only leaf directories: `create_dir_all` on `a/b/c` automatically creates `a` and `a/b`!
+    let sorted_parents: Vec<PathBuf> = parent_set.into_iter().collect();
+    let mut leaf_dirs: Vec<&PathBuf> = Vec::with_capacity(sorted_parents.len());
+    for i in 0..sorted_parents.len() {
+        let is_ancestor_of_next =
+            (i + 1 < sorted_parents.len()) && sorted_parents[i + 1].starts_with(&sorted_parents[i]);
+        if !is_ancestor_of_next {
+            leaf_dirs.push(&sorted_parents[i]);
+        }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    leaf_dirs.par_iter().for_each(|dir| {
+        let _ = fs::create_dir_all(dir);
+    });
+    #[cfg(target_arch = "wasm32")]
+    leaf_dirs.iter().for_each(|dir| {
+        let _ = fs::create_dir_all(dir);
+    });
 
     let tbd_written = AtomicU64::new(0);
     let files_written = AtomicU64::new(0);
 
-    // Parallel file emission across all cores (sequential on wasm32)
+    // Parallel file emission on freshly created empty `sdk_dir` (zero redundant `lstat` before write/symlink)
     #[cfg(not(target_arch = "wasm32"))]
     let active_iter = active.par_iter();
     #[cfg(target_arch = "wasm32")]
@@ -2454,24 +2756,54 @@ fn synthesize_one_sdk(
         let dst = sdk_dir.join(rel);
         let ok = match entry {
             VirtualEntry::TbdBytes(bytes) => {
-                if fs::write(&dst, bytes.as_slice()).is_ok() {
+                let linked = shared_pool
+                    .is_some_and(|pool| fs::hard_link(pool.join(rel), &dst).is_ok());
+                if linked || fs::write(&dst, bytes.as_slice()).is_ok() {
                     tbd_written.fetch_add(1, Ordering::Relaxed);
                     true
                 } else {
                     false
                 }
             }
-            VirtualEntry::PatchedBytes(bytes) => fs::write(&dst, bytes.as_slice()).is_ok(),
+            VirtualEntry::PatchedBytes(bytes) => {
+                let linked = shared_pool
+                    .is_some_and(|pool| fs::hard_link(pool.join(rel), &dst).is_ok());
+                linked || fs::write(&dst, bytes.as_slice()).is_ok()
+            }
             VirtualEntry::FileLinkOrCopy(src) => {
                 if flat_mode {
-                    hardlink_or_copy(src, &dst).is_ok()
-                } else {
-                    create_symlink_file_or_dir(src, &dst)
+                    fs::hard_link(src, &dst)
+                        .or_else(|_| fs::copy(src, &dst).map(|_| ()))
                         .or_else(|_| hardlink_or_copy(src, &dst))
                         .is_ok()
+                } else {
+                    #[cfg(unix)]
+                    {
+                        std::os::unix::fs::symlink(src, &dst)
+                            .or_else(|_| create_symlink_file_or_dir(src, &dst))
+                            .or_else(|_| hardlink_or_copy(src, &dst))
+                            .is_ok()
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        create_symlink_file_or_dir(src, &dst)
+                            .or_else(|_| hardlink_or_copy(src, &dst))
+                            .is_ok()
+                    }
                 }
             }
-            VirtualEntry::IntraSymlink(target) => create_symlink_file_or_dir(target, &dst).is_ok(),
+            VirtualEntry::IntraSymlink(target) => {
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(target, &dst)
+                        .or_else(|_| create_symlink_file_or_dir(target, &dst))
+                        .is_ok()
+                }
+                #[cfg(not(unix))]
+                {
+                    create_symlink_file_or_dir(target, &dst).is_ok()
+                }
+            }
         };
         if ok {
             files_written.fetch_add(1, Ordering::Relaxed);
@@ -2494,8 +2826,13 @@ fn synthesize_one_sdk(
     let _ = relax_embedded_c_unavailability(sdk_dir, spec.llvm_sys, flat_mode);
     let _ = prune_duplicate_usr_swiftmodules(sdk_dir);
 
-    let swiftinterfaces_written =
-        synthesize_swiftinterfaces_for_sdk(sdk_dir, spec, &os_ver, &index.swiftinterface_cache);
+    let swiftinterfaces_written = synthesize_swiftinterfaces_for_sdk(
+        sdk_dir,
+        spec,
+        &os_ver,
+        &index.swiftinterface_cache,
+        body_cache,
+    );
     let _ = reexport_coreaudio_in_audio_swiftinterfaces(sdk_dir);
     let extra_tbds = ensure_usr_lib_swift_tbds_rewritten(sdk_dir);
     tbd_written.fetch_add(extra_tbds, Ordering::Relaxed);
@@ -2503,6 +2840,10 @@ fn synthesize_one_sdk(
         let _ = prune_broken_symlinks(sdk_dir);
     }
 
+    let _ = write_lf_text(
+        &sdk_dir.join("vfs-overlay.json"),
+        "{\n  \"version\": 0,\n  \"case-sensitive\": \"false\",\n  \"roots\": []\n}\n",
+    );
     write_sdk_settings_json(sdk_dir, spec, &os_ver, deploy)
         .map_err(|e| format!("Failed writing SDKSettings.json: {e}"))?;
     write_lf_text(&marker, &expected_marker)
@@ -2628,6 +2969,22 @@ pub fn run_synth_sdks(cfg: &SynthSdksConfig) -> Result<SynthSdksReport, String> 
 
     let run_parallel = || -> Result<(String, BTreeMap<String, SingleSdkSummary>), String> {
         let index = build_shared_source_index(&cfg.macos_sdk, flat_mode)?;
+        let shared_pool = if specs.len() >= 2 {
+            cfg.output_dir
+                .as_deref()
+                .and_then(|root| ensure_shared_cas_pool(root, &index, flat_mode, cfg.force))
+        } else {
+            cfg.output_dir.as_deref().and_then(|root| {
+                let p = root.join(".sdk-shared-pool");
+                if p.join(".apple_cross_pool_marker").is_file() {
+                    Some(p)
+                } else {
+                    None
+                }
+            })
+        };
+        let body_cache: RwLock<HashMap<SwiftBodyCacheKey, Arc<std::sync::OnceLock<String>>>> =
+            RwLock::new(HashMap::with_capacity(index.swiftinterface_cache.len() * 2));
 
         #[cfg(not(target_arch = "wasm32"))]
         let spec_iter = specs.par_iter();
@@ -2643,6 +3000,8 @@ pub fn run_synth_sdks(cfg: &SynthSdksConfig) -> Result<SynthSdksReport, String> 
                 let deploy = deploy_for_spec(cfg, spec);
                 let summary = synthesize_one_sdk(
                     &index,
+                    shared_pool.as_deref(),
+                    &body_cache,
                     spec,
                     &sdk_dir,
                     &deploy,

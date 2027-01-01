@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Apple SDK synthesis (TBD v4/v5, `.swiftinterface`, 8-platform parallel synthesizer)
+//! Apple SDK synthesis (TBD v4/v5, `.swiftinterface`, 8-platform parallel synthesizer),
+//! Automatic Multi-PCH (`plan-pch`), Multi-Backend GPU Acceleration (`gpu_cc`),
 //! and native `argv[0]` multicall compiler/linker driver.
 
+pub mod auto_pch;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod driver;
 #[cfg(target_arch = "wasm32")]
@@ -21,6 +23,8 @@ pub mod driver {
         ))
     }
 }
+pub mod gpu_cc;
+pub mod shader_pipeline;
 pub mod swiftinterface;
 pub mod synth_sdks;
 pub mod tbd;

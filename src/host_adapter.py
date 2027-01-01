@@ -2478,13 +2478,19 @@ def execute_cross_driver(config: Mapping[str, Any], user_args: Sequence[str]) ->
                 common_args.extend(["-iframework", str(Path(sdk) / "System" / "Library" / "Frameworks")])
 
             clang_res = str(config.get("clang_resource_dir") or "")
-            if clang_res and (Path(clang_res) / "include").is_dir():
+            applied_clang_res = bool(clang_res and (Path(clang_res) / "include").is_dir())
+            if applied_clang_res:
                 common_args.extend(["-resource-dir", clang_res])
             cxx_inc = str(config.get("cxx_include_dir") or "")
             if is_cxx and cxx_inc and Path(cxx_inc).is_dir():
                 common_args.extend(["-idirafter", cxx_inc])
             clang_inc = str(config.get("clang_include_dir") or "")
-            if clang_inc and Path(clang_inc).is_dir():
+            if (
+                not applied_clang_res
+                and clang_inc
+                and Path(clang_inc).is_dir()
+                and not (Path(clang_inc) / "module.modulemap").is_file()
+            ):
                 common_args.extend(["-idirafter", clang_inc])
             brew_sysroot = str(config.get("brew_sysroot_dir") or "")
             if brew_sysroot and (Path(brew_sysroot) / "include").is_dir():
@@ -2719,13 +2725,14 @@ def write_windows_native_wrapper_bundle(
                 "    if sdk:",
                 "        ca.extend(['-iframework', os.path.join(sdk, 'System', 'Library', 'Frameworks')])",
                 "    cr = str(cfg.get('clang_resource_dir') or '')",
-                "    if cr and os.path.isdir(os.path.join(cr, 'include')):",
+                "    _has_cr = bool(cr and os.path.isdir(os.path.join(cr, 'include')))",
+                "    if _has_cr:",
                 "        ca.extend(['-resource-dir', cr])",
                 "    cx = str(cfg.get('cxx_include_dir') or '')",
                 "    if is_cxx and cx and os.path.isdir(cx):",
                 "        ca.extend(['-idirafter', cx])",
                 "    ci = str(cfg.get('clang_include_dir') or '')",
-                "    if ci and os.path.isdir(ci):",
+                "    if (not _has_cr) and ci and os.path.isdir(ci) and (not os.path.isfile(os.path.join(ci, 'module.modulemap'))):",
                 "        ca.extend(['-idirafter', ci])",
                 "    br = str(cfg.get('brew_sysroot_dir') or '')",
                 "    if br and os.path.isdir(os.path.join(br, 'include')):",

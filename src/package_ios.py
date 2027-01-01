@@ -1600,6 +1600,20 @@ def pack_ipa_zip(app_bundle: Path, output_zip: Path) -> Path:
     """Pack `<App>.app` into `Payload/<App>.app/...` preserving POSIX permissions & symlinks."""
     output_zip.parent.mkdir(parents=True, exist_ok=True)
     app_name = app_bundle.name
+    try:
+        from src.rust_core import run_rust_zip_pack
+
+        _zp = run_rust_zip_pack(
+            input_dir=app_bundle,
+            output_zip=output_zip,
+            prefix=f"Payload/{app_name}",
+            restore_framework_symlinks=True,
+            deterministic=True,
+        )
+        if isinstance(_zp, dict) and _zp.get("ok") is True and output_zip.is_file():
+            return output_zip
+    except Exception:
+        pass
 
     with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for cur_str, dirnames, filenames in os.walk(app_bundle, followlinks=False):
@@ -1762,55 +1776,118 @@ def package_ios(
         )
         effective_verify_entitlements = str(san_ent_path)
 
-    sign_ios_app_bundle(
-        app_bundle,
-        codesign_identity=codesign_identity,
-        p12_file=p12_file,
-        p12_base64=p12_base64,
-        p12_password=p12_password,
-        cert_sha1=cert_sha1,
-        windows_cert_thumbprint=windows_cert_thumbprint,
-        entitlements_path=effective_verify_entitlements,
-        preserve_raw_entitlements=True if effective_verify_entitlements != entitlements_path else preserve_raw_entitlements,
-        extension_entitlements=extension_entitlements,
-        bundle_id=bundle_id,
-        work_dir=wd,
-    )
-
     slug = sanitize_filename(app_name)
     ipa_path = ""
     tipa_path = ""
-    if fmt in ("ipa", "both"):
-        dst_ipa = Path(os.path.abspath(ipa_out.strip())) if ipa_out.strip() else (out_root / f"{slug}-arm64.ipa")
-        pack_ipa_zip(app_bundle, dst_ipa)
-        ipa_path = str(dst_ipa)
-        if check_linkage:
-            verify_artifact_path(
-                dst_ipa,
-                expected_arches=["arm64"],
-                require_signed=True,
-                check_linkage=True,
-                check_nested=True,
-                entitlements_path=effective_verify_entitlements or None,
-            )
+    dst_ipa = (Path(os.path.abspath(ipa_out.strip())) if ipa_out.strip() else (out_root / f"{slug}-arm64.ipa")) if fmt in ("ipa", "both") else None
+    dst_tipa = (out_root / f"{slug}-arm64.tipa") if fmt in ("tipa", "both") else None
 
-    if fmt in ("tipa", "both"):
-        dst_tipa = out_root / f"{slug}-arm64.tipa"
-        if ipa_path and Path(ipa_path).is_file():
-            dst_tipa.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(ipa_path, dst_tipa)
-        else:
-            pack_ipa_zip(app_bundle, dst_tipa)
-        tipa_path = str(dst_tipa)
-        if check_linkage and not ipa_path:
-            verify_artifact_path(
-                dst_tipa,
-                expected_arches=["arm64"],
-                require_signed=True,
-                check_linkage=True,
-                check_nested=True,
-                entitlements_path=effective_verify_entitlements or None,
-            )
+    import src.common as _common_mod
+    from src.rust_core import run_rust_bundle_pipeline
+
+    _can_fast_pipeline = (
+        os.environ.get("APPLE_CROSS_BUNDLE_PIPELINE", "1").strip() != "0"
+        and codesign_identity.strip().lower() == "adhoc"
+        and not p12_file.strip()
+        and not p12_base64.strip()
+        and not windows_cert_thumbprint.strip()
+        and run_cmd is _common_mod.run_cmd
+    )
+    _pipeline_done = False
+    if _can_fast_pipeline:
+        if check_linkage:
+            from src.verify_artifacts import _verify_ios_bundle_metadata
+
+            _verify_ios_bundle_metadata(app_bundle)
+        _ext_san_map: dict[str, str] = {}
+        if extension_entitlements:
+            _emb_mp = app_bundle / "embedded.mobileprovision"
+            for _ek, _ev in extension_entitlements.items():
+                _ep = Path(_ev).resolve()
+                if not _ep.is_file():
+                    continue
+                if preserve_raw_entitlements:
+                    _ext_san_map[str(_ek)] = str(_ep)
+                else:
+                    _safe_ek = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(_ek))
+                    _dst_ee = wd / f"sanitized-ext-{_safe_ek}.entitlements"
+                    sanitize_entitlements_for_signing(
+                        _ep,
+                        _dst_ee,
+                        mode="adhoc",
+                        bundle_id=f"{bundle_id}.{_safe_ek}" if bundle_id else "",
+                        profile_path=None,
+                        preserve_raw=False,
+                    )
+                    _ext_san_map[str(_ek)] = str(_dst_ee)
+        _bp_spec: dict[str, object] = {
+            "app_bundle": str(app_bundle),
+            "platform": "embedded",
+            "sign_adhoc": True,
+            "verify": bool(check_linkage),
+            "expected_arches": ["arm64"],
+            "check_linkage": bool(check_linkage),
+            "check_nested": True,
+            "entitlements_xml_file": effective_verify_entitlements or None,
+            "extension_entitlements": _ext_san_map,
+            "ipa_output": str(dst_ipa) if dst_ipa is not None else None,
+            "tipa_output": str(dst_tipa) if dst_tipa is not None else None,
+            "restore_framework_symlinks": True,
+            "deterministic": True,
+        }
+        _bp_rep = run_rust_bundle_pipeline(_bp_spec, work_dir=wd)
+        if isinstance(_bp_rep, dict) and _bp_rep.get("ok") is True:
+            if dst_ipa is not None and dst_ipa.is_file():
+                ipa_path = str(dst_ipa)
+            if dst_tipa is not None and dst_tipa.is_file():
+                tipa_path = str(dst_tipa)
+            _pipeline_done = True
+
+    if not _pipeline_done:
+        sign_ios_app_bundle(
+            app_bundle,
+            codesign_identity=codesign_identity,
+            p12_file=p12_file,
+            p12_base64=p12_base64,
+            p12_password=p12_password,
+            cert_sha1=cert_sha1,
+            windows_cert_thumbprint=windows_cert_thumbprint,
+            entitlements_path=effective_verify_entitlements,
+            preserve_raw_entitlements=True if effective_verify_entitlements != entitlements_path else preserve_raw_entitlements,
+            extension_entitlements=extension_entitlements,
+            bundle_id=bundle_id,
+            work_dir=wd,
+        )
+
+        if dst_ipa is not None:
+            pack_ipa_zip(app_bundle, dst_ipa)
+            ipa_path = str(dst_ipa)
+            if check_linkage:
+                verify_artifact_path(
+                    dst_ipa,
+                    expected_arches=["arm64"],
+                    require_signed=True,
+                    check_linkage=True,
+                    check_nested=True,
+                    entitlements_path=effective_verify_entitlements or None,
+                )
+
+        if dst_tipa is not None:
+            if ipa_path and Path(ipa_path).is_file():
+                dst_tipa.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ipa_path, dst_tipa)
+            else:
+                pack_ipa_zip(app_bundle, dst_tipa)
+            tipa_path = str(dst_tipa)
+            if check_linkage and not ipa_path:
+                verify_artifact_path(
+                    dst_tipa,
+                    expected_arches=["arm64"],
+                    require_signed=True,
+                    check_linkage=True,
+                    check_nested=True,
+                    entitlements_path=effective_verify_entitlements or None,
+                )
 
     altstore_source_path = ""
     if altstore_source_out.strip() and ipa_path:

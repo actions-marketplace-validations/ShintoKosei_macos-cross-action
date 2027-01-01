@@ -1271,6 +1271,8 @@ def compile_metal_shaders(
     *,
     codegen_dir: str | Path,
     include_dirs: Sequence[str | Path] = (),
+    platform: str = "ios",
+    deployment_target: str = "16.0",
 ) -> dict[str, Any]:
     """Bundle preprocessed `.metal` shaders into `default.metal.src` and emit the ObjC `MTLDevice` bridge."""
     files = [Path(p) for p in metal_files if Path(p).is_file()]
@@ -1296,8 +1298,46 @@ def compile_metal_shaders(
     shim_m = cgen / "__apple_cross_metal_shim.m"
     shim_m.write_text(_METAL_OBJC_RUNTIME_SHIM.lstrip(), encoding="utf-8")
 
+    import os
+
+    offline_metallib = ""
+    _has_byo_metal = any(
+        Path(p).is_file()
+        for p in (
+            r"C:\Program Files\Metal Developer Tools\ios\bin\metal.exe",
+            r"C:\Program Files\Metal Developer Tools\macos\bin\metal.exe",
+            "/mnt/c/Program Files/Metal Developer Tools/ios/bin/metal.exe",
+            "/mnt/c/Program Files/Metal Developer Tools/macos/bin/metal.exe",
+        )
+    )
+    _force_emit_metallib = os.environ.get("APPLE_CROSS_EMIT_OFFLINE_METALLIB", "").strip() == "1"
+    if (
+        _force_emit_metallib
+        or os.environ.get("APPLE_CROSS_METAL_BIN", "").strip()
+        or (_has_byo_metal and os.environ.get("APPLE_CROSS_EMIT_OFFLINE_METALLIB", "").strip() != "0")
+    ):
+        try:
+            from src.rust_core import run_rust_shader_compile
+
+            ml_out = out_dir / "default.metallib"
+            rep = run_rust_shader_compile(
+                chain="msl-to-metallib",
+                input_path=merged_src,
+                output_path=ml_out,
+                platform=platform,
+                deployment_target=deployment_target,
+            )
+            if isinstance(rep, dict) and ml_out.is_file():
+                if bool(rep.get("is_authentic_air")) or _force_emit_metallib:
+                    offline_metallib = str(ml_out)
+                else:
+                    ml_out.unlink(missing_ok=True)
+        except Exception:
+            offline_metallib = ""
+
     return {
         "bundled_shader_path": str(merged_src),
+        "offline_metallib_path": offline_metallib,
         "shim_objc_path": str(shim_m),
         "shader_count": len(files),
     }

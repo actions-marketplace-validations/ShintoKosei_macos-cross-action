@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "apple-cross-core"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "core-archive",
  "core-crypto",
@@ -60,7 +60,7 @@ checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 
 [[package]]
 name = "core-archive"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "core-macho",
  "crc32fast",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "core-crypto"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "core-macho",
  "memchr",
@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "core-macho"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "core-sdk"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "aho-corasick",
  "core-macho",
@@ -111,6 +111,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "sha2",
  "walkdir",
 ]
 

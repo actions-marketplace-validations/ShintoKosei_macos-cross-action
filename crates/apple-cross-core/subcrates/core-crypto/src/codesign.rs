@@ -81,6 +81,7 @@ pub struct CodesignAdhocConfig {
     pub target_path: PathBuf,
     pub identifier: Option<String>,
     pub entitlements_xml_file: Option<PathBuf>,
+    pub extension_entitlements: std::collections::BTreeMap<String, PathBuf>,
     pub hardened_runtime: bool,
     pub deep: bool,
     pub p12_file: Option<PathBuf>,
@@ -520,9 +521,26 @@ impl PreparedSignatureBlobs {
         let hash_offset = self.cd_hash_offset();
         let cd_len = self.cd_length(code_limit);
 
-        // Compute code page SHA-256 hashes (parallel on 8 MiB rayon pool for large native binaries)
+        // Compute code page SHA-256 hashes (L1 GPU offload via CUDA/Vulkan when available, or 8 MiB rayon pool)
         #[cfg(not(target_arch = "wasm32"))]
-        let code_hashes: Vec<[u8; 32]> = if n_code_slots >= 256 {
+        let gpu_pref = core_macho::gpu_runtime::GpuBackendPref::from_env();
+        #[cfg(not(target_arch = "wasm32"))]
+        let code_hashes: Vec<[u8; 32]> = if matches!(
+            gpu_pref,
+            core_macho::gpu_runtime::GpuBackendPref::Cuda
+                | core_macho::gpu_runtime::GpuBackendPref::Vulkan
+        ) || (gpu_pref == core_macho::gpu_runtime::GpuBackendPref::Auto
+            && (n_code_slots >= 65_536
+                || (n_code_slots >= 512 && core_macho::gpu_runtime::GpuEngine::is_global_warm()))
+            && {
+                let probe = core_macho::gpu_runtime::GpuEngine::global().probe_report(gpu_pref);
+                probe.cuda_available || probe.vulkan_is_hardware_gpu
+            })
+        {
+            core_macho::gpu_runtime::GpuEngine::global()
+                .sha256_4k_pages(signed_prefix, gpu_pref)
+                .0
+        } else if n_code_slots >= 256 {
             let compute = || {
                 (0..n_code_slots)
                     .into_par_iter()
@@ -1707,10 +1725,12 @@ fn sign_single_binary_file(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sign_bundle_recursive(
     bundle_dir: &Path,
     explicit_identifier: Option<&str>,
     entitlements_xml: Option<&str>,
+    ext_entitlements_map: &std::collections::BTreeMap<String, String>,
     hardened_runtime: bool,
     deep: bool,
     signed_targets: &mut Vec<SignedTargetInfo>,
@@ -1746,11 +1766,22 @@ fn sign_bundle_recursive(
             if already_signed.contains(&nb_canon) {
                 continue;
             }
-            // Nested bundles do NOT inherit the top-level app's entitlements or explicit identifier
+            // Nested bundles do NOT inherit the top-level app's entitlements, except explicit per-extension overrides
+            let nested_ent = nb
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|nm| ext_entitlements_map.get(nm))
+                .or_else(|| {
+                    nb.file_stem()
+                        .and_then(|s| s.to_str())
+                        .and_then(|st| ext_entitlements_map.get(st))
+                })
+                .map(|s| s.as_str());
             sign_bundle_recursive(
                 &nb,
                 None,
-                None,
+                nested_ent,
+                ext_entitlements_map,
                 hardened_runtime,
                 true,
                 signed_targets,
@@ -1916,6 +1947,20 @@ pub fn run_codesign_adhoc(cfg: &CodesignAdhocConfig) -> Result<CodesignAdhocRepo
         None
     };
 
+    let mut ext_ent_xml_map = std::collections::BTreeMap::new();
+    for (ext_key, ext_path) in &cfg.extension_entitlements {
+        let raw = fs::read_to_string(ext_path).map_err(|e| {
+            format!(
+                "Failed reading extension entitlements XML {} ({}): {e}",
+                ext_key,
+                ext_path.display()
+            )
+        })?;
+        let cleaned = raw.replace("\r\n", "\n").replace('\r', "\n");
+        let _ = encode_entitlements_der(&cleaned)?;
+        ext_ent_xml_map.insert(ext_key.clone(), cleaned);
+    }
+
     let mut signed_targets = Vec::new();
     let mut already_signed = HashSet::new();
 
@@ -1924,6 +1969,7 @@ pub fn run_codesign_adhoc(cfg: &CodesignAdhocConfig) -> Result<CodesignAdhocRepo
             &cfg.target_path,
             cfg.identifier.as_deref(),
             ent_xml.as_deref(),
+            &ext_ent_xml_map,
             cfg.hardened_runtime,
             cfg.deep,
             &mut signed_targets,

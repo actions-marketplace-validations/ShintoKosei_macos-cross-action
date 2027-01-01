@@ -2775,8 +2775,9 @@ fn resolve_clang_driver_cmd(
                 .into_owned(),
         );
     }
-    if !cfg.clang_resource_dir.is_empty() && Path::new(&cfg.clang_resource_dir).join("include").is_dir()
-    {
+    let applied_res_dir = !cfg.clang_resource_dir.is_empty()
+        && Path::new(&cfg.clang_resource_dir).join("include").is_dir();
+    if applied_res_dir {
         common_args.push("-resource-dir".to_string());
         common_args.push(cfg.clang_resource_dir.clone());
     }
@@ -2784,7 +2785,11 @@ fn resolve_clang_driver_cmd(
         common_args.push("-idirafter".to_string());
         common_args.push(cfg.cxx_include_dir.clone());
     }
-    if !cfg.clang_include_dir.is_empty() && Path::new(&cfg.clang_include_dir).is_dir() {
+    if !applied_res_dir
+        && !cfg.clang_include_dir.is_empty()
+        && Path::new(&cfg.clang_include_dir).is_dir()
+        && !Path::new(&cfg.clang_include_dir).join("module.modulemap").is_file()
+    {
         common_args.push("-idirafter".to_string());
         common_args.push(cfg.clang_include_dir.clone());
     }

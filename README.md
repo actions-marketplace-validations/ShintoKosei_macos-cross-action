@@ -4,27 +4,27 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[![CI](https://img.shields.io/github/actions/workflow/status/ShintoKosei/apple-cross-action/ci.yml?branch=main&logo=githubactions&logoColor=white&label=CI)](https://github.com/ShintoKosei/apple-cross-action/actions/workflows/ci.yml)
-[![Rust Core](https://img.shields.io/github/actions/workflow/status/ShintoKosei/apple-cross-action/rust-core.yml?branch=main&logo=rust&logoColor=white&label=Rust%20Core)](https://github.com/ShintoKosei/apple-cross-action/actions/workflows/rust-core.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/ShintoKosei/apple-cross-action/ci.yml?branch=main&logo=githubactions&logoColor=white&label=CI)](https://github.com/ShintoKosei/apple-cross-action/actions/workflows/ci.yml) [![Rust Core](https://img.shields.io/github/actions/workflow/status/ShintoKosei/apple-cross-action/rust-core.yml?branch=main&logo=rust&logoColor=white&label=Rust%20Core)](https://github.com/ShintoKosei/apple-cross-action/actions/workflows/rust-core.yml)
+[![GPU: NVIDIA CUDA](https://img.shields.io/badge/GPU-NVIDIA%20CUDA%20PTX64-76B900?logo=nvidia&logoColor=white)](docs/REFERENCE.md) [![GPU: Vulkan SPIR-V](https://img.shields.io/badge/GPU-Vulkan%20SPIR--V-AC162C?logo=vulkan&logoColor=white)](docs/REFERENCE.md)
+[![Shaders: Apple Metal 3.1](https://img.shields.io/badge/Shaders-Apple%20Metal%203.1-1D1D1F?logo=apple&logoColor=white)](docs/REFERENCE.md) [![WASI: simd128](https://img.shields.io/badge/WASI-simd128-654FF0?logo=webassembly&logoColor=white)](https://github.com/ShintoKosei/llvm-apple-wasi)
 [![Marketplace](https://img.shields.io/badge/Marketplace-apple--cross--action-2563EB?logo=githubactions&logoColor=white)](https://github.com/marketplace/actions/macos-cross-compile-dmg-packager-linux)
-[![Release](https://img.shields.io/github/v/release/ShintoKosei/apple-cross-action?display_name=tag&logo=github&logoColor=white&label=Release)](https://github.com/ShintoKosei/apple-cross-action/releases)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2563EB?logo=apache&logoColor=white)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/ShintoKosei/apple-cross-action?display_name=tag&logo=github&logoColor=white&label=Release)](https://github.com/ShintoKosei/apple-cross-action/releases) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2563EB?logo=apache&logoColor=white)](LICENSE)
 
 Compile, sign, and package **14 languages** into installable **macOS (`.dmg`/`.pkg`)**, **iOS/iPadOS (`.ipa`/`.tipa`)**, and **watchOS / tvOS / visionOS** artifacts directly on **Linux, Windows, Android, HarmonyOS, iPhone/iPad systems or devices, and GitHub Actions** — works out of the box with no Apple account or certificates, with optional `.p12`/`.p8` support for formal signing, notarization, and TestFlight release.
 
-> **5 Non-Mac Host Platforms** (6 execution environments including Windows Native & WSL2: `Linux` · `Windows (Native & WSL2)` · `Android Termux` · `HarmonyOS 7` · `📱 iOS/iPadOS a-Shell`) × **5 Apple Targets** (`macOS` · `iOS/iPadOS` · `watchOS` · `tvOS` · `visionOS`) × **14 Languages** — powered by pure-Rust **`apple-cross-core`** (`v2.0.0` / `@v2`).
+> **5 Non-Mac Host Platforms** (6 execution environments: `Linux` · `Windows (Native & WSL2)` · `Android Termux` · `HarmonyOS 7` · `📱 iOS/iPadOS a-Shell`) × **5 Apple Targets** (`macOS` · `iOS/iPadOS` · `watchOS` · `tvOS` · `visionOS`) × **14 Languages** — powered by pure-Rust **`apple-cross-core`** (`v2.1.0` / `@v2`, **`29` subcommands**, **NVIDIA CUDA & Vulkan GPU Acceleration**).
 
 ## 1. Core Pipeline & Five-Host × Five-OS Matrix
 
 ```mermaid
 flowchart LR
-    S["1. Setup<br/>5-OS SDK (schema=40)<br/>skip-sdk / Rust Core"] --> B["2. 14-Language Build<br/>Swift / ObjC / C / C++ / Rust / Zig<br/>Go / Kotlin / Java / C# / TS / Py / Dart / Lua"]
-    B --> P["3. Sign & Pack<br/>8B LINKEDIT Alignment<br/>Pure-Rust codesign & Icons<br/>.dmg / .pkg / .ipa / .tipa"]
+    S["1. Setup<br/>5-OS SDK (schema=40)<br/>skip-sdk / Rust Core"] --> B["2. 14-Lang + GPU Build<br/>CUDA/Vulkan Mega-Batch & Daemon<br/>Swift / ObjC / C / C++ / Rust / Zig..."]
+    B --> P["3. GPU Prelink, Sign & Pack<br/>4-Way GPU ld -r + 8B LINKEDIT<br/>Pure-Rust codesign · .dmg / .ipa"]
     P --> V["4. Verify & Ship<br/>8-Gate DMG & Anti-Stub UI<br/>Notary & TestFlight<br/>cleanup-guard Shred"]
 ```
 
 | Non-Mac Host Platform (6 Environments) | Target Apple OSes (`schema=40`) | Key Toolchain & Runtime Highlights | Privilege |
-| --- | --- | --- | --- |
+| :--- | :--- | :--- | :---: |
 | **🐧 Linux (`x86_64` & `arm64`)** | All 5 OS + Simulators | Full 14-language parity: Swift 6.4+, LLVM `21->18`, Flutter, RN/Expo (ARM64 `hermesc`), KMP (`x86_64`), `.NET / Avalonia`, Godot, Unity, Electron | Zero |
 | **🪟 Windows (Native NTFS & WSL2)** | All 5 OS + Simulators (`ReparsePoint == 0`) | **Native (`--native`)**: Win64 LLVM + Rust/PE `.exe` shims, Cert Store, virtual `.framework` symlinks; **WSL2 (`ext4`)**: full Linux parity (Swift 6.4+, KMP, Flutter) | **Zero UAC / Zero Dev Mode** |
 | **🤖 Android Termux (`aarch64`)** | All 5 OS + Simulators (`17.6s` cold) | Termux LLVM 21 + Rust drivers, Go `1.27+` CGO, Swift 6.4 overlay, C/Rust/Python/Expo *(no `aarch64` KMP)* | Unrooted build |
@@ -40,8 +40,10 @@ flowchart LR
 
 Every `.dmg` below is built from **100% real upstream open-source repositories** and passes all 8 automated mountless deep gates (`UDIF koly+mish+CRC-32`, `Info.plist` + valid `.icns`, `/Applications` symlink, 8B Mach-O alignment + zero host-path leakage, pure-Rust deep `codesign` + `macho-verify --strict-codesign --check-nested`, zero broken symlinks & NTFS `ReparsePoint == 0`, `0o755` executable mode):
 
+<details><summary><b>Expand: Full 14-Language / 25-Project / 28-DMG macOS Compatibility Table</b></summary>
+
 | Language & Framework | Real Open-Source Project | Arch & Size | Key Engineering Highlight | Status |
-| --- | --- | --- | --- | --- |
+| :--- | :--- | :---: | :--- | :---: |
 | **🧡 Swift (SwiftPM)** | `SwiftFormat` (`nicklockwood/SwiftFormat`) | `Universal2` · `3.33 MiB` | `194+1` pure Swift files via `Swift 6.4.4`, official `.icns`, 8/8 gates | ✅ Built & Signed |
 | **💙 Objective-C (AppKit/Cocoa)** | `KnockKnock` (`objective-see/KnockKnock`) | `Universal2` · `3.05 MiB` | `54` `.m` / `0` `.swift`, `-fobjc-arc -fmodules`, upstream `libDumpBTM.a`, 8/8 gates | ✅ Built & Signed |
 | **⚙️ C / CMake** | `SDL3 Snake` (`libsdl-org/SDL` 3.4.22) | `Universal2` · `2.29 MiB` | Official `01-snake` (WSL2, HarmonyOS 7 & `📱 iOS/iPadOS a-Shell`) + pure-Rust `codesign` | ✅ Built & Signed |
@@ -57,12 +59,16 @@ Every `.dmg` below is built from **100% real upstream open-source repositories**
 | **🐦 Dart / Flutter & 🤖 Godot 4** | `LocalSend` · `Dodge the Creeps` | `Universal2` · `22.12 MiB` · `58.19 MiB` | Universal2 Rust FFI + `flutter_assets`/`AssetManifest.bin` & Godot 4.4 Universal2 | ✅ Built & Signed |
 | **🕹️ Unity & LÖVE 2D** | `Daggerfall Unity` · `UltraStar Play` · `Mari0 (LÖVE)` | `50.49` / `218.27` / `13.44 MiB` | Dual-host Win & WSL2 8/8 gates, zero-symlink ONNX `@rpath` fix (`7` / `10` / `11` Mach-Os) | ✅ Built & Signed |
 
+</details>
+
 ### 📱 iOS / watchOS / Audio Five-Host Real Open-Source Matrix
 
 **Status Legend**: **`🟢 Verified`** (pixel-verified live UI & interactive rendering, `0` crashes) · **`✅ Built & Signed`** (compiled, aligned, signed & structurally verified) · **`⏳ Planned`** (host integration queued) · **`⚪ Upstream N/A`** (upstream toolchain unavailable on host)
 
+<details><summary><b>Expand: Full 17-Project iOS / watchOS / Pro-Audio Five-Host Matrix</b></summary>
+
 | Project *(Stack)* | Verified Artifacts | 🐧 Linux | 🪟 Windows (Native & WSL2) | 🤖 Android Termux | 🏵️ HarmonyOS 7 | 📱 iOS/iPadOS a-Shell |
-| --- | --- | --- | --- | --- | --- | --- |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **LocalSend** *(Flutter AOT + Rust FFI)* | `35.66 MiB` AOT `.ipa` · `56.24 MiB` JIT `.ipa` | 🟢 Verified | 🟢 Verified<br/>*(WSL2; no Win Swift)* | ✅ Built & Signed | ⏳ Planned | ⚪ Upstream N/A<br/>No WASI |
 | **Opuix** *(Compose Multiplatform)* | `11.06 MiB` `.dmg` · `12.12 MiB` `.ipa` | 🟢 Verified | 🟢 Verified<br/>*(WSL2; no Win KMP)* | ⚪ Upstream N/A<br/>No ARM KMP | ⚪ Upstream N/A<br/>No ARM KMP | ⚪ Upstream N/A<br/>No WASI |
 | **PeopleInSpace** *(KMP + SwiftUI)* | `10.28 MiB` `.ipa` | 🟢 Verified | 🟢 Verified<br/>*(WSL2; no Win KMP)* | ⚪ Upstream N/A<br/>No ARM KMP | ⚪ Upstream N/A<br/>No ARM KMP | ⚪ Upstream N/A<br/>No WASI |
@@ -80,6 +86,8 @@ Every `.dmg` below is built from **100% real upstream open-source repositories**
 | **Element X** *(Swift 6 / 27 SPM)* | `120.51 MiB` `.ipa` (5 FW + 2 `.appex`) | ✅ Built & Signed | ✅ Built & Signed<br/>*(WSL2; no Win Swift)* | ⏳ Planned | ⏳ Planned | ⚪ Upstream N/A<br/>No WASI |
 | **WatchNotes** *(watchOS 10 SwiftUI)* | `3.10 MiB` watchOS `.ipa` (`Assets.car`) | ✅ Built & Signed | ✅ Built & Signed<br/>*(WSL2)* | ⏳ Planned | ⏳ Planned | ⚪ Upstream N/A<br/>No WASI |
 | **ClapSawDemo & DISTRHO/DPF** *(Universal2 Pro Audio)* | `90 KB` `.clap` · `62 KB` `.vst3` · `49 KB` `.component` `.pkg` | ✅ Built & Signed | ✅ Built & Signed<br/>*(WSL2)* | ⏳ Planned | ⏳ Planned | ⏳ Planned |
+
+</details>
 
 > **Verification Scope**: `🟢 Verified` marks live cold-launch, authentic UI rendering, and interactive verification (`0` crashes) on ARM64 iOS `27.2.1` (container runtime notes & full SHA-256 ledger archived in [docs/ENGINEERING-NOTES.md](docs/ENGINEERING-NOTES.md)); always smoke-test App Store releases on a physical iPhone with certificate signing.
 
@@ -163,49 +171,64 @@ jobs:
 
 All 14 actions expose consistent inputs (`runs.using: "node24"`, zero npm dependencies; `@v1` remains available for `v1.8.x`). Full input, output, and environment variable specs live in [Complete Reference](docs/REFERENCE.md):
 
+<details><summary><b>Expand: All 14 @v2 Actions Key Inputs & Defaults Table</b></summary>
+
 | Action Group | Key Inputs & Defaults | Purpose |
-| --- | --- | --- |
+| :--- | :--- | :--- |
 | **`actions/setup@v2`** (and root `@v2`) | `accept-apple-sdk-license` (`"false"`), `skip-sdk` (`"false"`), `sdk-mode` (`"full"` \| `"minimal-stubs"`), `sdk-cache-dir`, `sdk-major-version` (auto-latest), `deployment-target` (`"13.0"`), `enable-ios` (`"false"`), `enable-watchos` / `enable-tvos` / `enable-visionos` / `enable-all-apple-sdks`, `install-swift` / `swift-version`, `brew-deps`, `mirror-profile` (`"auto"` \| `"cn"`) | Stage & cache 5-OS SDKs (`schema=40`) or `<1s` zero-CDN mode, Rust core, LLVM/Swift/Go/Zig wrappers, Homebrew bottles |
 | **`actions/package@v2`** (macOS) | `app-name`, `bundle-id`, `version` (`"1.0.0"`), `bundle-type` (`"app"` \| `"plugin"` \| `"framework"` \| `"binary"`), `arm64-binary` / `x64-binary` / `universal` (`"false"`), `app-bundle`, `icon-path`, `info-plist-extra`, `codesign-identity` (`"adhoc"`), `p12-base64` / `p12-password` / `cert-sha1` / `windows-cert-thumbprint`, `entitlements-path`, `build-dmg` (`"true"`), `build-pkg`, `build-xcframework`, `channels` (e.g. `"app-store,developer-id"`), `notarize` / `notary-submission-id` | Strip, align, sign, notarize & pack macOS `.app`, `.dmg`, Flat `.pkg`, `.clap`/`.vst3`/`.component`, `.xcframework.zip`, `.dSYM.zip`, CLI `binary`, Homebrew Cask |
 | **`actions/package-ipa@v2`** (iOS) | `app-name`, `bundle-id`, `min-ios-version` (`"16.0"`), `arm64-binary` / `app-bundle`, `icon-path` (auto opaque RGB `@2x`/`@3x` + `CFBundleIcons`), `info-plist-extra`, `allow-local-networking` (`"false"`), `scene-delegate-class`, `resources-dir` / `frameworks-dir`, `codesign-identity` (`"adhoc"`), `p12-*` / `cert-sha1` / `mobileprovision-*` / `entitlements-path` / `preserve-raw-entitlements`, `package-format` (`"ipa"` \| `"tipa"` \| `"both"`) | Assemble, align (`stroff % 8 == 0`), inject opaque RGB SpringBoard icons & Scene bridge, bottom-up sign & pack `.ipa` / `.tipa` |
 | **Builders** (`build-xcodeproj`, `build-flutter-ios`, `build-rn-ios`, `build-unity-apple`, `setup-kotlin-native`, `package-miniapp`) | `project-path` / `project-dir`, `platform` (`"ios"` \| `"macos"` \| `"watchos"` \| `"tvos"` \| `"visionos"`), `build-mode` (`"release"` \| `"profile"` \| `"debug"`), `ios-gen-snapshot`, `allow-hermesc-source-build` (`"true"`), `create-tipa`, `use-pch` (`"true"`), `kotlin-version` (`"2.5.0"`), `engine` (`"webview"` \| `"finclip"` *(bring-your-own commercial SDK)* \| `"uniapp"`) | End-to-end zero-Mac compilation for SwiftUI/SwiftPM, Flutter (AOT & Debug JIT), RN/Expo (Hermes `.hbc`), Unity, KMP, and Mini-Programs |
 | **Verify, Ship & Shred** (`verify`, `provision`, `upload-testflight`, `cleanup-guard`) | `path`, `arches`, `require-signed` (`"true"`), `require-authentic-ui` (`"false"`), `ui-stack`; `bundle-id`, `profile-type` (`"IOS_APP_STORE"`), `app-store-connect-key-id` / `issuer-id` / `private-key`; `artifact-path`, `auto-build-number`, `testflight-groups`, `whats-new`; `secret-paths`, `transient-dirs`, `shred-passes` (`"1"`) | Zero-SDK structural/anti-stub verification, zero-Keychain ASC provisioning, concurrent chunked TestFlight upload & unconditional `node24` secret shredding |
 
-## 5. 🦀 Rust Core Engine & Speed Benchmarks
+</details>
 
-`crates/apple-cross-core` is a **zero-C-dependency** 5-member pure-Rust workspace (`edition = "2024"`, **`rustc >= 1.85.0`** MSRV, `zlib-rs` SIMD) with standalone `codesign` (ASN.1 DER entitlements, zero external `rcodesign` for ad-hoc) and `asc-jwt` (pure-Rust ES256 JWT, zero `openssl`). Builds cleanly across all **3 targets**:
+## 5. 🦀 Rust Core, GPU Mega-Batch Compiler, Mach-O Prelinker & Shader Matrix
+
+`crates/apple-cross-core` is a **zero-C-dependency, zero-FFI-crate** 5-member pure-Rust workspace (`edition = "2024"`, **`rustc >= 1.85.0`** MSRV), combining a zero-`nvcc` **2-Dispatch `Mega-Batch` GPU Compiler** (`CType::FnPtr` function-pointer algebra, `float`/`double`/`CGFloat`, non-fragile ObjC classes, **100% pure-GPU on 33K-LOC `google/gumbo-parser`**), a **4-Way Byte-Identical GPU Parallel Mach-O `ld -r` Prelinker (`gpu-prelink`)**, a **Resident Warm-VRAM `gpu-daemon`** (`256 MiB` RAM `.o` cache), and a **6-Chain All-Platform Shader/CUDA Pipeline** (`is_authentic_air` guard):
 
 ```bash
-# 1. Native host build (Linux / Windows Native & WSL2 / Android Termux / HarmonyOS 7)
+# 1. Three-target build: Native host (Linux / Win Native & WSL2 / Termux / HarmonyOS 7) · WASI (+simd128, a-Shell) · iOS Native Mach-O
 cargo build --release --manifest-path crates/apple-cross-core/Cargo.toml
-
-# 2. WASI build (+simd128 also enabled by default in crates/apple-cross-core/.cargo/config.toml; 📱 iOS/iPadOS a-Shell & HarmonyOS Phone)
 RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-wasip1 --manifest-path crates/apple-cross-core/Cargo.toml
-
-# 3. Native iOS ARM64 Mach-O build (jailbroken OpenSSH / Procursus & container native mode)
 cargo build --release --target aarch64-apple-ios --manifest-path crates/apple-cross-core/Cargo.toml
 
-# Full 5-member workspace tests & standalone CLI subcommands
+# 2. Run 56 workspace tests, whole-project GPU OFF/ON A/B build, warm-VRAM daemon & 6-chain shader self-test
 cargo test --workspace --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
-./crates/apple-cross-core/target/release/apple-cross-core doctor
-./crates/apple-cross-core/target/release/apple-cross-core synth-sdks --macos-sdk ./MacOSX.sdk --output-dir ./sdks
-./crates/apple-cross-core/target/release/apple-cross-core udzo-compress --input ./MyApp.iso --output ./MyApp.dmg
-./crates/apple-cross-core/target/release/apple-cross-core macho-verify --require-codesign ./MyApp.app
+./crates/apple-cross-core/target/release/apple-cross-core gpu-build-project --spec project.json --ab-compare
+./crates/apple-cross-core/target/release/apple-cross-core gpu-daemon start --gpu-backend auto
+./crates/apple-cross-core/target/release/apple-cross-core shader-matrix --run-self-test
 ```
 
-- **Test Snapshot (`v2.0.0`)**: Rust MSRV **`rustc >= 1.85.0`** 5-member workspace (**Windows `39 passed`** / **WSL2 Linux `42 passed`**, identical with `--workspace` or default `default-members`; on-device historical snapshots: Termux `35 passed` / HarmonyOS 7 `35 passed`; `wasm32-wasip1` `+simd128` **`1.86 MiB`** & native `aarch64-apple-ios` **`2.36 MiB`** zero warnings); dual-host `pytest` **`324+ passed, 0 failed`** on Windows Native (`ReparsePoint == 0`) & WSL2.
+- **Release Gate Snapshot (`v2.1.0`)**: 5-member workspace exposing **`29` subcommands** (adding `gpu-mega-compile`, `gpu-prelink`, `gpu-build-project`, `gpu-daemon`, `shader-compile`, `shader-matrix` + `compile_commands.json` ingestion; **Rust `56 passed, 0 failed, 0 clippy warnings`**, `wasm32-wasip1` `+simd128` **`3.13 MiB` (`3,278,358 B`)**, dual-host `pytest` **`359 passed, 0 failed`**, Windows NTFS `ReparsePoint == 0`).
 
-| Benchmark (Python / WASI -> Pure-Rust Core) | 🪟 Windows NTFS (`ReparsePoint == 0`) | 🐧 Linux / WSL2 (`ext4`) | 📱 Mobile (`Termux` / `HarmonyOS 7` / `📱 iOS/iPadOS a-Shell`) |
-| --- | --- | --- | --- |
-| **8-SDK Cold Synthesis** (5 Apple OS + Simulators) | `23m 03s` -> ⚡ **`1m 08s`** (**🚀 20x**) | `2m 31s` -> ⚡ **`6.0s`** (**🚀 25x**) | Termux ⚡ **`17.6s`** · HarmonyOS 7 ⚡ **`30.1s`** (warm `0.02s`) |
-| **`.dmg` Compression** (`128 MiB` ISO -> `UDZO`) | `1.7s` -> ⚡ **`0.15s`** (**🚀 11x**) | `3.2s` -> ⚡ **`0.14s`** (**🚀 23x**) | `a-Shell` WASI `2.1s` -> Native ⚡ **`0.07s`** (**🚀 29x**) |
-| **Deep Align + Verify** (`ElementX.app` `260 MiB`) | `0.36s` -> ⚡ **`0.08s`** (**🚀 4.2x**) | `0.25s` -> ⚡ **`0.016s`** (**🚀 16x**) | Pure-Rust `codesign`: HarmonyOS 7 ⚡ **`0.23ms`** · `a-Shell` ⚡ **`2.6ms`** |
-| **Real Open-Source E2E Packaging** | C `SDL3` ⚡ **`~4s`** · Go `Fyne` ⚡ **`~6s`** | Kotlin `Opuix` ⚡ **`~18s`** | Large `120 MiB` Swift `Element X` (27 SPM + 5 FW) ⚡ **`~4m 08s`** |
+### ⚡ Whole-Project GPU OFF vs GPU ON Speed Comparison (Dual-Host Physical NVIDIA RTX 4090)
 
+| Workload / Pipeline Stage | GPU OFF Baseline | CPU SIMD / Multi-Core | Physical **RTX 4090** GPU ON (`cuda` / `vulkan`) | Speedup |
+| :--- | :---: | :---: | :--- | :---: |
+| **Whole-Project `.c → .dmg` (`Gumbo` & `128-TU`)** | `560.95 ms` (`~4.8s` 128-TU) | `80.9 ms` (`6.78 ms` 128-TU) | **`wsl2-cuda` `93.87 ms`** (`50.93 ms` compile, `10.16x`) · **`win-cuda` 128-TU `6.54 ms` (`19,569 TUs/s`)** | **🚀 `5.98x`–`730x`** |
+| **Resident `gpu-daemon` Incremental & `Makefile`** | `1,723–2,326 ms` (11× cold) | `152.9–511.0 ms` (11× CPU) | **`wsl2-cuda` 1-line edit `2.25 ms`** (`5.78 ms` wall) · 11× serial **`24.36 ms`** (`win-cuda` `419.3 ms`) | **🚀 `20.8x`–`70.8x`** |
+| **GPU Mach-O `ld -r` Prelink & `Auto-Multi-PCH`** | `SDL3` `6.10s` · `48-TU` `20.1s` | `SDL3` `4.19s` (`258/262` PCH) | **4-way byte-identical** (`cpu == cuda == vk == daemon`), `3,390` relocs **`7.83 ms`**, `109K` relocs `17.6 ms` | **🚀 `1.46x`–`9.78x`** |
+| **L1 4 MiB DFA + 32 MiB `codesign` & Bundle Pack** | `Bevy` `2,163 ms` (`879 ms` 21-proc) | `Bevy` `883 ms` (`108.9 ms` DMG) | **RTX 4090 `win-cuda` DFA `1.55 ms` (`2,588 MB/s`, `2.72x` CPU)** · SHA-256 **`5,210 MB/s`** warm | **🚀 `2.45x`–`3.19x`** |
+| **8-SDK Cold Synthesis & Swift DAG (`gpu-swift-scan`)** | `2m 31s` (`2 GiB` `ENOSPC`) | `.sdk-shared-pool/` **`10.26s`** | **`964 MiB` disk (`-75%`)** · **RTX 4090 `win-cuda` 128-file Swift DAG `0.36 ms`** (`wsl2-cuda` `0.67 ms`) | **🚀 `20x`–`25x`** |
+
+<details><summary><b>Expand: Standalone All-Platform GPU & Shader Compilation Matrix (Linux · Windows Native · WSL2 · Android · HarmonyOS · iOS)</b></summary>
+
+| Shader / GPU Compilation Chain | 🐧 Linux (`x86_64`/`arm64`) | 🪟 Windows Native (`MSVC`) | 🐧 WSL2 (`GPU-PV`) | 🤖 Android (`Termux`) | 🏵️ HarmonyOS 7 (`musl`) | 📱 iOS/iPadOS (`a-Shell` WASI / Native) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`GLSL -> SPIR-V` (`0x07230203`)** | ✅ Built-in Rust + `glslc` + **Live Vulkan** | ✅ Built-in Rust + `glslc` + **Live `win-vulkan`** | ✅ Built-in Rust + `glslc` + Vulkan | ✅ Built-in Rust + `libvulkan.so` dispatch | ✅ Built-in Rust + `libvulkan.so` dispatch | ✅ Built-in WASI Pure-Rust (`0.80 ms`, 0-proc) |
+| **`HLSL -> SPIR-V` (`[numthreads]` CS 6.0)** | ✅ Built-in Rust + `dxc` + **Live Vulkan** | ✅ Built-in Rust + `dxc` + **Live `win-vulkan`** | ✅ Built-in Rust + `dxc` + Vulkan | ✅ Built-in Rust + `libvulkan.so` dispatch | ✅ Built-in Rust + `libvulkan.so` dispatch | ✅ Built-in WASI Pure-Rust (`0.04 ms`, 0-proc) |
+| **`SPIR-V -> MSL` (Apple Metal 3.1 `.metal`)** | ✅ Built-in Rust SSA decoder + `spirv-cross` | ✅ Built-in Rust SSA decoder + `spirv-cross` | ✅ Built-in Rust SSA decoder + `spirv-cross` | ✅ Built-in Rust Metal 3.1 emitter | ✅ Built-in Rust Metal 3.1 emitter | ✅ Built-in WASI Pure-Rust (`0.10 ms`, 0-proc) |
+| **`MSL -> AIR` (Darwin `0x0B17C0DE` `.air`)** | ✅ `llvm-as` `air64` bitcode (`2.2 KB`) + Built-in | ✅ Auto BYO `metal.exe` + `llvm-as` `air64` | ✅ WSL2 `/mnt/c` `metal.exe` + `llvm-as` `air64` | ✅ Termux `llvm-as` `air64` + Built-in | ✅ Harmonybrew `llvm-as` `air64` + Built-in | ✅ Built-in WASI Pure-Rust `0x0B17C0DE` bitcode |
+| **`AIR -> metallib` (Apple `MTLB` `.metallib`)** | ✅ Built-in Pure-Rust `MTLB` packager (`SHA-256`) | ✅ Auto BYO `metallib.exe` + Built-in `MTLB` | ✅ WSL2 `/mnt/c` `metallib.exe` + Built-in `MTLB` | ✅ Built-in `MTLB` packager + runtime shim | ✅ Built-in `MTLB` packager + runtime shim | ✅ Built-in WASI `MTLB` + `MTLDevice` bridge |
+| **`CUDA (.cu) -> PTX` (Zero-`nvcc` `sm_75`)** | ✅ Zero-`nvcc` `clang -x cuda` + Built-in Rust | ✅ Zero-`nvcc` Win Clang `nvptx64` + Built-in | ✅ Zero-`nvcc` Clang `nvptx64` + Built-in | ✅ Termux Clang `nvptx64` + Built-in Rust | ✅ Harmonybrew Clang `nvptx64` + Built-in | ✅ Built-in WASI Pure-Rust PTX64 (`0.07 ms`) |
+| **`Mega-Batch + Prelink + gpu-daemon`** | ✅ `cuda` / `vulkan` / 4-way `ld -r` | ✅ **RTX 4090 `win-cuda` + Winsock** | ✅ **RTX 4090 `wsl2-cuda` (`2.25 ms`)** | ✅ `termux-vulkan` + NEON SIMD | ✅ `harmonyos-vulkan` + NEON/WASI | ✅ WASI `+simd128` (`3,746 TUs/s`) |
+
+</details>
 ## 6. Capability & Credential Boundaries
 
 | Tier | Credentials Needed | What You Can Do | Explicit Boundary |
-| --- | --- | --- | --- |
+| :--- | :--- | :--- | :--- |
 | **Default (Zero-Secret)** | None (pure-Rust ad-hoc `codesign`) | Compile 14 languages for all 5 Apple OSes, ad-hoc sign, pack `.dmg`/`.pkg`/`.ipa`/`.tipa`/`.xcframework`, run 8-gate DMG & anti-stub verification | **Not** for App Store upload or direct install on stock non-jailbroken iPhones (re-sign via AltStore/SideStore/Tier 1 first) |
 | **Optional Tier 1** | `.p12` (+ password or Windows Cert Store) + `.mobileprovision` | Formal Developer ID & Apple Distribution / Ad-Hoc / Development signing (`cert-sha1`), physical iPhone install, Gatekeeper-ready `.app`/`.dmg`/`.pkg` | No Apple Notary or TestFlight upload without Tier 2 |
 | **Optional Tier 2** | App Store Connect `.p8` API key (`APPSTORE_*` aliases supported) | Pure-Rust `asc-jwt`, macOS notarization & stapling (`notary-submission-id`), zero-Keychain provisioning (`actions/provision`), concurrent TestFlight upload (`actions/upload-testflight`), unconditional secret shredding (`actions/cleanup-guard`) | Requires Apple Developer Program membership |
@@ -214,12 +237,12 @@ cargo test --workspace --release --locked --manifest-path crates/apple-cross-cor
 
 - **[Complete Reference](docs/REFERENCE.md)** — Full inputs/outputs for all 14 Actions (`@v2`, `@v1` compatible), local `apple-cross` & pure-Rust `apple-cross-core` CLIs, 5 non-Mac host platforms (6 execution environments incl. `🏵️ HarmonyOS 7 PC & Phone` & dual-track `📱 iOS/iPadOS a-Shell`), multi-ecosystem builders, and TestFlight / Notarization / `cleanup-guard`.
 - **[Engineering Notes & Artifact Ledger](docs/ENGINEERING-NOTES.md)** — Complete engineering findings archive, container runtime verification notes, HarmonyOS 7 & `📱 iOS/iPadOS a-Shell` dual-track audits, and full 25-entry (28 unique SHA-256) `.dmg` + iOS/watchOS/Audio SHA-256 artifact ledger.
-- **[Changelog](CHANGELOG.md)** — Full bilingual release history (`v2.0.0` down to `v1.0.0`).
+- **[Changelog](CHANGELOG.md)** — Full bilingual release history (`v2.1.0` down to `v1.0.0`).
 
 | Need | Recommended Repository | License |
-| --- | --- | --- |
+| :--- | :--- | :---: |
 | Zero-Mac 5-OS build, signing, notarization, packaging, 8-gate DMG/anti-stub verify & TestFlight upload | [**`ShintoKosei/apple-cross-action`**](https://github.com/ShintoKosei/apple-cross-action) (this repo) | `Apache-2.0` |
 | Streamlined LLVM/Clang/LLD `wasm32-wasip1` toolchains for `📱 iOS/iPadOS a-Shell` & WASI | [**`ShintoKosei/llvm-apple-wasi`**](https://github.com/ShintoKosei/llvm-apple-wasi) | `Apache-2.0 WITH LLVM-exception` |
 | Headless real iOS / macOS VM boot, live UI-tree/screenshot/audio E2E, or CocoaPods `xcodebuild` | [**`ShintoKosei/xcode-linux-arm-action`**](https://github.com/ShintoKosei/xcode-linux-arm-action) | `GPL-3.0-only` |
 
-> **Compatibility & License**: Listed on GitHub Marketplace as **Apple Cross-Compile & DMG/IPA Packager (Linux)** (formerly `ShintoKosei/macos-cross-action`; `301` redirect, `macos-cross` CLI alias, and floating `@v1` legacy tag preserved alongside `@v2`). Zero npm dependencies (`runs.using: "node24"`), zero redistributed Apple proprietary binaries, and 100% pure-Python fallback (`APPLE_CROSS_DISABLE_RUST_CORE=1`). Licensed under [`Apache-2.0`](LICENSE) ([`NOTICE`](NOTICE) · [`SECURITY.md`](SECURITY.md)). Setting `accept-apple-sdk-license: "true"` confirms acceptance of the [Apple Xcode and Apple SDKs Agreement](https://www.apple.com/legal/sla/docs/xcode.pdf); `dist/post.mjs` and `actions/cleanup-guard` unconditionally wipe staged SDKs and signing secrets at teardown.
+> **Compatibility & License**: Listed on GitHub Marketplace as **Apple Cross-Compile & DMG/IPA Packager (Linux)** (formerly `ShintoKosei/macos-cross-action`; `301` redirect, `macos-cross` CLI alias, and floating `@v1` legacy tag preserved alongside `@v2`). Zero npm dependencies (`runs.using: "node24"`), zero redistributed Apple proprietary binaries, powered by a unified pure-Rust + WASI core engine (`crates/apple-cross-core` `v2.1.0`). Licensed under [`Apache-2.0`](LICENSE) ([`NOTICE`](NOTICE) · [`SECURITY.md`](SECURITY.md)). Setting `accept-apple-sdk-license: "true"` confirms acceptance of the [Apple Xcode and Apple SDKs Agreement](https://www.apple.com/legal/sla/docs/xcode.pdf); `dist/post.mjs` and `actions/cleanup-guard` unconditionally wipe staged SDKs and signing secrets at teardown.

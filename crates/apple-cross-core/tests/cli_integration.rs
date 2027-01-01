@@ -66,7 +66,7 @@ fn cli_version_reports_schema_40_and_all_subcommands() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["ok"], true);
     assert_eq!(v["name"], "apple-cross-core");
-    assert_eq!(v["version"], "2.0.1");
+    assert_eq!(v["version"], "2.1.0");
     assert_eq!(v["schema_version"], 40);
     let subs: Vec<&str> = v["subcommands"]
         .as_array()
@@ -90,10 +90,24 @@ fn cli_version_reports_schema_40_and_all_subcommands() {
         "codesign",
         "codesign-adhoc",
         "asc-jwt",
+        "plan-pch",
+        "dmg-pack",
+        "bundle-pipeline",
+        "gpu-probe",
+        "gpu-bench",
+        "gpu-compile",
+        "gpu-swift-scan",
+        "gpu-mega-compile",
+        "gpu-hybrid-compile",
+        "gpu-prelink",
+        "gpu-build-project",
+        "gpu-daemon",
+        "shader-compile",
+        "shader-matrix",
     ] {
         assert!(subs.contains(&expected), "missing subcommand {expected}");
     }
-    assert_eq!(subs.len(), 15);
+    assert_eq!(subs.len(), 29);
 }
 
 #[test]
@@ -212,7 +226,7 @@ fn cli_platform_suffixed_core_stem_runs_cli_not_driver() {
     );
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["ok"], true);
-    assert_eq!(v["version"], "2.0.1");
+    assert_eq!(v["version"], "2.1.0");
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -972,4 +986,397 @@ fn cli_asc_jwt_generates_and_verifies_es256_signature() {
         .expect("CLI ES256 JWT signature must verify");
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_v210_plan_pch_dmg_pack_bundle_pipeline_and_swiftinterface_retarget() {
+    use apple_cross_core::swiftinterface::{
+        retarget_swiftinterface_flags_only, rewrite_swiftinterface_for_ios,
+    };
+
+    // 1. Verify retarget_swiftinterface_flags_only is byte-exact vs full rewrite_swiftinterface_for_ios
+    let sample_si = "// swift-interface-format-version: 1.0\n\
+// swift-module-flags: -target arm64-apple-macos15.0 -enable-objc-interop -module-name DemoKit\n\
+// swift-module-flags-ignorable: -target arm64e-apple-macos15.0 -interface-compiler-version 6.0\n\
+import Swift\n\
+@available(macOS 14.0, *)\n\
+public struct Widget {\n\
+  @inlinable public func value() -> Int {\n\
+    let x = { () -> Int in return 42 }()\n\
+    return x\n\
+  }\n\
+}\n";
+    let base_ios = rewrite_swiftinterface_for_ios(
+        sample_si, "arm64", "18.2", false, "16.0", "ios", "iOS", "DemoKit",
+    );
+    let full_arm64e = rewrite_swiftinterface_for_ios(
+        sample_si, "arm64e", "18.2", false, "16.0", "ios", "iOS", "DemoKit",
+    );
+    let fast_arm64e = retarget_swiftinterface_flags_only(&base_ios, "arm64e", "18.2", false, "16.0", "ios");
+    assert_eq!(fast_arm64e, full_arm64e, "arm64e fast retarget mismatch");
+
+    let full_sim = rewrite_swiftinterface_for_ios(
+        sample_si, "x86_64", "18.2", true, "16.0", "ios", "iOS", "DemoKit",
+    );
+    let fast_sim = retarget_swiftinterface_flags_only(&base_ios, "x86_64", "18.2", true, "16.0", "ios");
+    assert_eq!(fast_sim, full_sim, "simulator fast retarget mismatch");
+
+    let tmp = make_tmp_dir("v210-pipeline");
+
+    // 2. Test plan-pch CLI isolating per-TU -I<dir> while clustering shared preambles
+    let pch_out = tmp.join("pch-cache");
+    let mut tus = Vec::new();
+    for idx in 0..5 {
+        let sub = tmp.join(format!("mod_{idx}"));
+        fs::create_dir_all(&sub).unwrap();
+        let c_file = sub.join(format!("unit_{idx}.c"));
+        fs::write(
+            &c_file,
+            format!(
+                "/* module {idx} */\n#include <stdio.h>\n#include <stdlib.h>\n#include \"local_{idx}.h\"\nint fn_{idx}(void) {{ return {idx}; }}\n"
+            ),
+        )
+        .unwrap();
+        tus.push(json!({
+            "id": format!("tu_{idx}"),
+            "source": c_file.to_str().unwrap(),
+            "compiler": "/usr/bin/clang",
+            "args": ["-target", "arm64-apple-ios16.0", "-O2", format!("-I{}", sub.display())]
+        }));
+    }
+    let pch_spec = tmp.join("plan-pch.json");
+    fs::write(
+        &pch_spec,
+        serde_json::to_string_pretty(&json!({
+            "output_dir": pch_out.to_str().unwrap(),
+            "min_tu_count": 4,
+            "max_clusters": 4,
+            "units": tus
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let p_res = Command::new(bin_path())
+        .args(["plan-pch", "--spec", pch_spec.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        p_res.status.success(),
+        "plan-pch failed: {}",
+        String::from_utf8_lossy(&p_res.stderr)
+    );
+    let pv: Value = serde_json::from_slice(&p_res.stdout).unwrap();
+    assert_eq!(pv["ok"], true);
+    assert_eq!(pv["covered_units"], 5);
+    assert_eq!(pv["clusters"].as_array().unwrap().len(), 1);
+    let job0 = &pv["clusters"][0];
+    let header_body = fs::read_to_string(job0["header_path"].as_str().unwrap()).unwrap();
+    assert!(header_body.contains("#include <stdio.h>"));
+    assert!(header_body.contains("#include <stdlib.h>"));
+    assert!(!header_body.contains("local_0.h"));
+
+    // 3. Test bundle-pipeline CLI (single-call ad-hoc sign + .appex entitlements + verify + .ipa + .tipa + zero-.iso .dmg)
+    fn build_ios_macho(cputype: u32, filetype: u32) -> Vec<u8> {
+        let mut cmds: Vec<u8> = Vec::new();
+        let text_sz = 0x4000u64;
+        let mut c_text = vec![0u8; 72 + 80];
+        c_text[0..4].copy_from_slice(&0x19u32.to_le_bytes());
+        c_text[4..8].copy_from_slice(&152u32.to_le_bytes());
+        c_text[8..14].copy_from_slice(b"__TEXT");
+        c_text[24..32].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        c_text[32..40].copy_from_slice(&text_sz.to_le_bytes());
+        c_text[48..56].copy_from_slice(&text_sz.to_le_bytes());
+        c_text[64..68].copy_from_slice(&1u32.to_le_bytes());
+        c_text[72..78].copy_from_slice(b"__text");
+        c_text[88..94].copy_from_slice(b"__TEXT");
+        c_text[72 + 40..72 + 48].copy_from_slice(&0x100u64.to_le_bytes());
+        c_text[72 + 48..72 + 52].copy_from_slice(&0x1000u32.to_le_bytes());
+        cmds.extend_from_slice(&c_text);
+
+        let mut c_bv = vec![0u8; 24];
+        c_bv[0..4].copy_from_slice(&0x32u32.to_le_bytes());
+        c_bv[4..8].copy_from_slice(&24u32.to_le_bytes());
+        c_bv[8..12].copy_from_slice(&2u32.to_le_bytes()); // PLATFORM_IOS
+        c_bv[12..16].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        c_bv[16..20].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        cmds.extend_from_slice(&c_bv);
+
+        let symoff = text_sz as usize;
+        let stroff = symoff + 19;
+        let strtab = b"\x00_main\x00";
+        let le_fs = (stroff - symoff) + strtab.len();
+        let mut c_le = vec![0u8; 72];
+        c_le[0..4].copy_from_slice(&0x19u32.to_le_bytes());
+        c_le[4..8].copy_from_slice(&72u32.to_le_bytes());
+        c_le[8..18].copy_from_slice(b"__LINKEDIT");
+        c_le[24..32].copy_from_slice(&(0x1_0000_0000u64 + text_sz).to_le_bytes());
+        c_le[32..40].copy_from_slice(&0x4000u64.to_le_bytes());
+        c_le[40..48].copy_from_slice(&text_sz.to_le_bytes());
+        c_le[48..56].copy_from_slice(&(le_fs as u64).to_le_bytes());
+        cmds.extend_from_slice(&c_le);
+
+        let mut c_sym = vec![0u8; 24];
+        c_sym[0..4].copy_from_slice(&0x02u32.to_le_bytes());
+        c_sym[4..8].copy_from_slice(&24u32.to_le_bytes());
+        c_sym[8..12].copy_from_slice(&(symoff as u32).to_le_bytes());
+        c_sym[12..16].copy_from_slice(&1u32.to_le_bytes());
+        c_sym[16..20].copy_from_slice(&(stroff as u32).to_le_bytes());
+        c_sym[20..24].copy_from_slice(&(strtab.len() as u32).to_le_bytes());
+        cmds.extend_from_slice(&c_sym);
+
+        let mut buf = vec![0u8; text_sz as usize + le_fs];
+        buf[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+        buf[4..8].copy_from_slice(&cputype.to_le_bytes());
+        buf[12..16].copy_from_slice(&filetype.to_le_bytes());
+        buf[16..20].copy_from_slice(&4u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&(cmds.len() as u32).to_le_bytes());
+        buf[32..32 + cmds.len()].copy_from_slice(&cmds);
+        buf[stroff..stroff + strtab.len()].copy_from_slice(strtab);
+        buf
+    }
+
+    let app_dir = tmp.join("PipeApp.app");
+    let appex_dir = app_dir.join("PlugIns/ShareExt.appex");
+    fs::create_dir_all(&appex_dir).unwrap();
+    fs::write(
+        app_dir.join("Info.plist"),
+        "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.example.pipe</string><key>CFBundleExecutable</key><string>PipeApp</string></dict></plist>\n",
+    )
+    .unwrap();
+    fs::write(app_dir.join("PipeApp"), build_ios_macho(0x0100_000C, 2)).unwrap();
+    fs::write(
+        appex_dir.join("Info.plist"),
+        "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.example.pipe.share</string><key>CFBundleExecutable</key><string>ShareExt</string></dict></plist>\n",
+    )
+    .unwrap();
+    fs::write(appex_dir.join("ShareExt"), build_ios_macho(0x0100_000C, 2)).unwrap();
+
+    let host_ent = tmp.join("host_ent.plist");
+    let ext_ent = tmp.join("ext_ent.plist");
+    fs::write(
+        &host_ent,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>application-identifier</key><string>TEAMID.com.example.pipe</string></dict></plist>\n",
+    )
+    .unwrap();
+    fs::write(
+        &ext_ent,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>application-identifier</key><string>TEAMID.com.example.pipe.share</string></dict></plist>\n",
+    )
+    .unwrap();
+
+    let ipa_p = tmp.join("out/PipeApp.ipa");
+    let tipa_p = tmp.join("out/PipeApp.tipa");
+    let dmg_p = tmp.join("out/PipeApp.dmg");
+    let bp_spec = tmp.join("bp.json");
+    fs::write(
+        &bp_spec,
+        serde_json::to_string_pretty(&json!({
+            "app_bundle": app_dir.to_str().unwrap(),
+            "platform": "ios",
+            "entitlements_xml_file": host_ent.to_str().unwrap(),
+            "extension_entitlements": {
+                "ShareExt.appex": ext_ent.to_str().unwrap()
+            },
+            "expected_arches": ["arm64"],
+            "ipa_output": ipa_p.to_str().unwrap(),
+            "tipa_output": tipa_p.to_str().unwrap(),
+            "dmg_output": dmg_p.to_str().unwrap(),
+            "dmg_volume_name": "PipeAppVol"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bp_res = Command::new(bin_path())
+        .args(["bundle-pipeline", "--spec", bp_spec.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        bp_res.status.success(),
+        "bundle-pipeline failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&bp_res.stdout),
+        String::from_utf8_lossy(&bp_res.stderr)
+    );
+    let bpv: Value = serde_json::from_slice(&bp_res.stdout).unwrap();
+    assert_eq!(bpv["ok"], true);
+    assert_eq!(bpv["verify"]["ok"], true);
+    assert!(ipa_p.is_file());
+    assert!(tipa_p.is_file());
+    assert!(dmg_p.is_file());
+    assert_eq!(fs::read(&ipa_p).unwrap(), fs::read(&tipa_p).unwrap());
+    let dmg_bytes = fs::read(&dmg_p).unwrap();
+    assert_eq!(&dmg_bytes[dmg_bytes.len() - 512..dmg_bytes.len() - 508], b"koly");
+    // Verify isolated extension entitlements were embedded into ShareExt Mach-O, not host entitlements
+    let ext_bin = fs::read(appex_dir.join("ShareExt")).unwrap();
+    let ext_str = String::from_utf8_lossy(&ext_bin);
+    assert!(ext_str.contains("TEAMID.com.example.pipe.share"));
+    assert!(!ext_str.contains("<string>TEAMID.com.example.pipe</string>"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+
+#[test]
+fn cli_v210_gpu_probe_compile_swift_scan_and_bench() {
+    let tmp = make_tmp_dir("v210_gpu_suite");
+
+    // 1. gpu-probe
+    let probe_out = Command::new(bin_path())
+        .args(["gpu-probe", "--gpu-backend", "auto"])
+        .output()
+        .unwrap();
+    assert!(probe_out.status.success());
+    let pv: Value = serde_json::from_slice(&probe_out.stdout).unwrap();
+    assert_eq!(pv["ok"], true);
+    let vk_avail = pv["vulkan_available"].as_bool().unwrap_or(false);
+    let test_backend = if vk_avail { "vulkan" } else { "cpu" };
+
+    // 2. gpu-compile (C99 + Objective-C -> 64-bit arm64 Mach-O .o)
+    let src_m = tmp.join("hello_gpu.m");
+    let out_o = tmp.join("hello_gpu.o");
+    fs::write(
+        &src_m,
+        r#"
+        #define BONUS 7
+        static int dead_fn(int a) { return a - 1; }
+        static int live_triple(int a) { return a * 3; }
+        long gpu_entry(const char *s, int x) {
+            id ns = [NSString stringWithUTF8String:s];
+            long len = (long)[ns length];
+            return len + (long)live_triple(x) + BONUS;
+        }
+        "#,
+    )
+    .unwrap();
+    let comp_out = Command::new(bin_path())
+        .args([
+            "gpu-compile",
+            "--input",
+            src_m.to_str().unwrap(),
+            "--output",
+            out_o.to_str().unwrap(),
+            "--platform",
+            "ios",
+            "--deployment-target",
+            "16.0",
+            "--gpu-backend",
+            test_backend,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        comp_out.status.success(),
+        "gpu-compile failed: {}",
+        String::from_utf8_lossy(&comp_out.stdout)
+    );
+    let cv: Value = serde_json::from_slice(&comp_out.stdout).unwrap();
+    assert_eq!(cv["ok"], true);
+    assert_eq!(cv["functions_compiled"], 2);
+    assert_eq!(cv["dead_static_functions_pruned"], 1);
+    assert!(out_o.is_file());
+
+    // 3. gpu-swift-scan
+    let sw_dir = tmp.join("Sources");
+    fs::create_dir_all(sw_dir.join("CoreKit")).unwrap();
+    fs::create_dir_all(sw_dir.join("AppUI")).unwrap();
+    fs::write(
+        sw_dir.join("CoreKit/Model.swift"),
+        "import Foundation\nimport Observation\n@Observable public final class StateModel {}\n",
+    )
+    .unwrap();
+    fs::write(
+        sw_dir.join("AppUI/App.swift"),
+        "import SwiftUI\nimport CoreKit\n@main struct DemoApp {}\n",
+    )
+    .unwrap();
+    let scan_out = Command::new(bin_path())
+        .args([
+            "gpu-swift-scan",
+            "--input",
+            sw_dir.to_str().unwrap(),
+            "--gpu-backend",
+            test_backend,
+        ])
+        .output()
+        .unwrap();
+    assert!(scan_out.status.success());
+    let sv: Value = serde_json::from_slice(&scan_out.stdout).unwrap();
+    assert_eq!(sv["ok"], true);
+    assert_eq!(sv["requires_macro_plugins"], true);
+    assert_eq!(sv["build_waves"].as_array().unwrap().len(), 2);
+
+    // 4. gpu-bench (compact fast parameters for CI unit test)
+    let bench_out = Command::new(bin_path())
+        .args([
+            "gpu-bench",
+            "--gpu-backend",
+            test_backend,
+            "--tu-count",
+            "8",
+            "--macho-mb",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(bench_out.status.success());
+    let bv: Value = serde_json::from_slice(&bench_out.stdout).unwrap();
+    assert_eq!(bv["ok"], true);
+    assert_eq!(bv["l1_dfa_monoid_4mb"]["bit_exact_parity"], true);
+    assert_eq!(bv["l1_sha256_macho_pages"]["bit_exact_parity"], true);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+
+#[test]
+fn cli_shader_matrix_and_mega_compile_end_to_end() {
+    let out = Command::new(bin_path())
+        .args(["shader-matrix", "--run-self-test"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "shader-matrix failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["all_chains_verified"], true);
+    assert_eq!(v["self_tests"].as_array().unwrap().len(), 6);
+
+    let dir = make_tmp_dir("mega-compile");
+    let c1 = dir.join("a.c");
+    let c2 = dir.join("b.m");
+    let o1 = dir.join("a.o");
+    let o2 = dir.join("b.o");
+    fs::write(&c1, "double scale_val(double x, int k) { return x * (double)k + 1.5; }\n").unwrap();
+    fs::write(
+        &c2,
+        "@interface Box : NSObject @property (nonatomic, assign) double v; - (double)read; @end\n\
+         @implementation Box - (double)read { return self.v + 2.0; } @end\n",
+    )
+    .unwrap();
+    let spec_p = dir.join("mega.json");
+    let spec = json!({
+        "platform": "ios",
+        "deployment_target": "16.0",
+        "gpu_backend": "auto",
+        "tus": [
+            { "input": c1, "output": o1 },
+            { "input": c2, "output": o2 }
+        ]
+    });
+    fs::write(&spec_p, serde_json::to_vec(&spec).unwrap()).unwrap();
+    let mout = Command::new(bin_path())
+        .args(["gpu-mega-compile", "--spec"])
+        .arg(&spec_p)
+        .output()
+        .unwrap();
+    assert!(mout.status.success());
+    let mv: Value = serde_json::from_slice(&mout.stdout).unwrap();
+    assert_eq!(mv["ok"], true);
+    assert_eq!(mv["succeeded_tus"], 2);
+    assert_eq!(mv["gpu_dispatches"], 2);
+    assert!(o1.is_file() && o2.is_file());
+    let _ = fs::remove_dir_all(&dir);
 }

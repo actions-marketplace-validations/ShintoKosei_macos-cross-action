@@ -369,9 +369,16 @@ pub fn run_zip_pack(cfg: &ZipPackConfig) -> Result<ZipPackReport, String> {
     let mut emitted_arc_names: HashSet<String> = HashSet::new();
 
     if !root_prefix.is_empty() {
+        for (slash_idx, _) in root_prefix.match_indices('/') {
+            let anc = format!("{}/", &root_prefix[..slash_idx]);
+            if emitted_arc_names.insert(anc.clone()) {
+                jobs.push(RawZipJob::Dir { arc_name: anc });
+            }
+        }
         let root_arc = format!("{root_prefix}/");
-        emitted_arc_names.insert(root_arc.clone());
-        jobs.push(RawZipJob::Dir { arc_name: root_arc });
+        if emitted_arc_names.insert(root_arc.clone()) {
+            jobs.push(RawZipJob::Dir { arc_name: root_arc });
+        }
     }
 
     let mut walk_entries: Vec<(String, PathBuf, fs::Metadata)> = Vec::new();

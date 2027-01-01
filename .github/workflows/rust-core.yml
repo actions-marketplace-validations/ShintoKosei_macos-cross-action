@@ -136,7 +136,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsSL https://wasmtime.dev/install.sh | bash
+          mkdir -p "$HOME/.wasmtime/bin"
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/v30.0.0/wasmtime-v30.0.0-x86_64-linux.tar.xz" \
+            | tar -xJ --strip-components=1 -C "$HOME/.wasmtime/bin" --wildcards '*/wasmtime'
+          chmod +x "$HOME/.wasmtime/bin/wasmtime"
+          "$HOME/.wasmtime/bin/wasmtime" --version
           echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
 
       - name: Run wasmtime CLI E2E smoke tests (version, synth-sdks, macho-align, codesign, asc-jwt, udzo-compress)

@@ -95,7 +95,7 @@ def _build_synthetic_universal2(arm64_slice: bytes, x64_slice: bytes) -> bytes:
 
 
 def test_version_bumped_to_2_0_1() -> None:
-    assert src.__version__ == "2.0.1"
+    assert tuple(int(x) for x in src.__version__.split(".")) >= (2, 0, 1)
 
 
 def test_extract_macho_embedded_info_plist_bundle_id_thin_and_universal(tmp_path: Path) -> None:

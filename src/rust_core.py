@@ -445,6 +445,7 @@ def ensure_rust_core_binary(
                 "--target-dir",
                 str(target_dir),
             ],
+            cwd=str(crate_dir),
             env=build_env,
             capture_output=True,
             text=True,
@@ -454,6 +455,10 @@ def ensure_rust_core_binary(
             check=False,
         )
         built = target_dir / "release" / _BINARY_NAME
+        if res.returncode == 0 and not built.is_file() and local_release.is_file():
+            # Seamless compatibility with `huacnlee/cargo`, which ignores `--target-dir`
+            # and materializes final binaries under `<workspace_root>/target/release/`.
+            built = local_release
         if res.returncode != 0 or not built.is_file():
             log_warn(
                 f"Rust core build failed (rc={res.returncode}); falling back to pure Python: "
@@ -1100,6 +1105,7 @@ def run_rust_codesign_adhoc(
     *,
     identifier: str = "",
     entitlements_xml_file: str | Path = "",
+    extension_entitlements: Mapping[str, str | Path] | None = None,
     hardened_runtime: bool = False,
     deep: bool = True,
     binary: Path | None = None,
@@ -1120,6 +1126,12 @@ def run_rust_codesign_adhoc(
             ent_raw = ent_raw[len("main:") :]
         cmd.extend(["--entitlements-xml-file", ent_raw])
         preopens.append(Path(ent_raw).resolve().parent)
+    if extension_entitlements:
+        for ext_name, ext_path in sorted(extension_entitlements.items()):
+            ep_str = str(ext_path).strip()
+            if ext_name and ep_str:
+                cmd.extend(["--ext-entitlements", f"{ext_name}={ep_str}"])
+                preopens.append(Path(ep_str).resolve().parent)
     if hardened_runtime:
         cmd.append("--hardened-runtime")
     if deep:
@@ -1259,3 +1271,517 @@ def run_rust_asc_jwt(
     finally:
         if tmp_dir is not None:
             tmp_dir.cleanup()
+
+
+def run_rust_plan_pch(
+    units: Sequence[Mapping[str, Any]],
+    *,
+    output_dir: str | Path,
+    max_clusters: int = 8,
+    min_tu_count: int = 4,
+    binary: Path | None = None,
+    wasm_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Plan Automatic Multi-PCH header closures via `apple-cross-core plan-pch` (native or WASI)."""
+    core_bin = binary if binary is not None else (None if wasm_path is not None else get_rust_core_binary())
+    wasm_bin = wasm_path or (None if core_bin is not None else get_rust_core_wasm())
+    if core_bin is None and wasm_bin is None:
+        return None
+    out_p = Path(output_dir).resolve()
+    out_p.mkdir(parents=True, exist_ok=True)
+    spec_path = out_p / ".plan-pch-spec.json"
+    spec_doc = {
+        "units": [
+            {
+                "id": str(u["id"]),
+                "source": str(u["source"]),
+                "compiler": str(u["compiler"]),
+                "args": [str(a) for a in u.get("args", ())],
+            }
+            for u in units
+        ],
+        "output_dir": str(out_p),
+        "max_clusters": int(max_clusters),
+        "min_tu_count": int(min_tu_count),
+    }
+    spec_path.write_text(json.dumps(spec_doc, ensure_ascii=False), encoding="utf-8", newline="\n")
+    cmd = ["plan-pch", "--spec", str(spec_path)]
+    if core_bin is not None:
+        res = _run_json_subcommand(core_bin, cmd, timeout=120, return_on_error=False)
+    else:
+        assert wasm_bin is not None
+        preopens: list[Path] = [out_p, *(Path(str(u["source"])).resolve().parent for u in units)]
+        res = _run_wasi_json_subcommand(wasm_bin, cmd, preopen_dirs=preopens, timeout=120, return_on_error=False)
+    if isinstance(res, dict) and res.get("ok") is True:
+        return res
+    return None
+
+
+def plan_and_compile_auto_pch(
+    units: Sequence[Mapping[str, Any]],
+    *,
+    pch_dir: str | Path,
+    compile_runner: Any,
+    max_workers: int = 8,
+    min_tu_count: int = 4,
+    max_clusters: int = 8,
+    enabled: bool = True,
+    binary: Path | None = None,
+    wasm_path: Path | None = None,
+) -> dict[str, str]:
+    """Run Wave-0 Automatic Multi-PCH planning & parallel `.pch` compilation (fail-open).
+
+    Returns a verified `unit_id -> pch_path` mapping for Wave-1 `-include-pch` injection.
+    """
+    if not enabled or len(units) < min_tu_count:
+        return {}
+    if os.environ.get("APPLE_CROSS_AUTO_PCH", "1").strip().lower() in ("0", "false", "no", "off"):
+        return {}
+    plan = run_rust_plan_pch(
+        units,
+        output_dir=pch_dir,
+        max_clusters=max_clusters,
+        min_tu_count=min_tu_count,
+        binary=binary,
+        wasm_path=wasm_path,
+    )
+    if not plan:
+        return {}
+    clusters = plan.get("clusters") or []
+    raw_map = plan.get("unit_pch_map") or {}
+    if not clusters or not raw_map:
+        return {}
+
+    import concurrent.futures
+
+    valid_pchs: set[str] = set()
+
+    def _build_one_cluster(cl: Mapping[str, Any]) -> str | None:
+        pch_p = Path(str(cl.get("pch_path") or ""))
+        comp = str(cl.get("compiler") or "")
+        c_args = [str(x) for x in (cl.get("pch_compile_args") or ())]
+        if not comp or not c_args or not str(pch_p):
+            return None
+        pch_p.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            compile_runner([comp, *c_args])
+            if pch_p.is_file():
+                return str(pch_p)
+        except Exception as exc:
+            log_warn(f"Auto-Multi-PCH cluster {cl.get('cluster_id')} skipped (fail-open): {exc}")
+        return None
+
+    workers = max(1, min(int(max_workers), len(clusters)))
+    if workers == 1:
+        for cl in clusters:
+            built = _build_one_cluster(cl)
+            if built:
+                valid_pchs.add(built)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for built in pool.map(_build_one_cluster, clusters):
+                if built:
+                    valid_pchs.add(built)
+
+    return {
+        str(uid): str(pch_path)
+        for uid, pch_path in raw_map.items()
+        if str(pch_path) in valid_pchs
+    }
+
+
+def run_rust_dmg_pack(
+    app_bundle: str | Path,
+    output_dmg: str | Path,
+    *,
+    volume_name: str = "",
+    level: int = 6,
+    include_applications_symlink: bool = True,
+    restore_framework_symlinks: bool = True,
+    extra_symlinks: Sequence[Any] = (),
+    deterministic: bool = True,
+    threads: int | None = None,
+    binary: Path | None = None,
+    wasm_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Stream an `.app` bundle directly to a compressed `UDZO .dmg` with zero temp `.iso` on disk."""
+    core_bin = binary if binary is not None else (None if wasm_path is not None else get_rust_core_binary())
+    wasm_bin = wasm_path or (None if core_bin is not None else get_rust_core_wasm())
+    if core_bin is None and wasm_bin is None:
+        return None
+    app_p = Path(app_bundle).resolve()
+    out_p = Path(output_dmg).resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    cmd: list[str] = [
+        "dmg-pack",
+        "--app-bundle",
+        str(app_p),
+        "--output",
+        str(out_p),
+        "--level",
+        str(int(level)),
+    ]
+    if volume_name.strip():
+        cmd.extend(["--volume-name", volume_name.strip()])
+    if not include_applications_symlink:
+        cmd.append("--no-applications-symlink")
+    if not restore_framework_symlinks:
+        cmd.append("--no-restore-framework-symlinks")
+    cmd.append("--deterministic" if deterministic else "--no-deterministic")
+    if threads is not None and threads > 0:
+        cmd.extend(["--threads", str(int(threads))])
+    for sym in extra_symlinks or ():
+        rel_p = getattr(sym, "rel_path", None) or (sym.get("rel_path") if isinstance(sym, Mapping) else None)
+        tgt_p = getattr(sym, "target", None) or (sym.get("target") if isinstance(sym, Mapping) else None)
+        if rel_p and tgt_p:
+            cmd.extend(["--extra-symlink", f"{rel_p}={tgt_p}"])
+
+    if core_bin is not None:
+        res = _run_json_subcommand(core_bin, cmd, timeout=600, return_on_error=False)
+    else:
+        assert wasm_bin is not None
+        res = _run_wasi_json_subcommand(
+            wasm_bin,
+            cmd,
+            preopen_dirs=[app_p.parent, out_p.parent],
+            timeout=600,
+            return_on_error=False,
+        )
+    if isinstance(res, dict) and res.get("ok") is True and out_p.is_file():
+        return res
+    return None
+
+
+def run_rust_bundle_pipeline(
+    spec: Mapping[str, Any],
+    *,
+    work_dir: str | Path | None = None,
+    threads: int | None = None,
+    binary: Path | None = None,
+    wasm_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Execute single-process `apple-cross-core bundle-pipeline` (sign + verify + .ipa/.tipa/.dmg)."""
+    core_bin = binary if binary is not None else (None if wasm_path is not None else get_rust_core_binary())
+    wasm_bin = wasm_path or (None if core_bin is not None else get_rust_core_wasm())
+    if core_bin is None and wasm_bin is None:
+        return None
+
+    tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        if work_dir is not None:
+            wd = Path(work_dir).resolve()
+            wd.mkdir(parents=True, exist_ok=True)
+        else:
+            tmp_dir = tempfile.TemporaryDirectory(prefix="apple-cross-bp-")
+            wd = Path(tmp_dir.name).resolve()
+        spec_path = wd / ".bundle-pipeline-spec.json"
+        spec_path.write_text(json.dumps(dict(spec), ensure_ascii=False), encoding="utf-8", newline="\n")
+        cmd: list[str] = ["bundle-pipeline", "--spec", str(spec_path)]
+        if threads is not None and threads > 0:
+            cmd.extend(["--threads", str(int(threads))])
+        if core_bin is not None:
+            res = _run_json_subcommand(core_bin, cmd, timeout=600, return_on_error=False)
+        else:
+            assert wasm_bin is not None
+            preopens: list[Path] = [wd]
+            for k in ("app_bundle", "entitlements_xml_file", "ipa_output", "tipa_output", "zip_output", "dmg_output"):
+                raw_v = spec.get(k)
+                if raw_v:
+                    preopens.append(Path(str(raw_v)).resolve().parent)
+            ext_map = spec.get("extension_entitlements")
+            if isinstance(ext_map, Mapping):
+                for ev in ext_map.values():
+                    if ev:
+                        preopens.append(Path(str(ev)).resolve().parent)
+            res = _run_wasi_json_subcommand(wasm_bin, cmd, preopen_dirs=preopens, timeout=600, return_on_error=False)
+        if isinstance(res, dict) and res.get("ok") is True:
+            return res
+        return None
+    finally:
+        if tmp_dir is not None:
+            tmp_dir.cleanup()
+
+
+def run_rust_gpu_probe(
+    *,
+    gpu_backend: str = "auto",
+    binary: Path | None = None,
+) -> dict[str, Any] | None:
+    """Query dynamic CUDA (`nvcuda.dll` / `libcuda.so.1`) and Vulkan (`vulkan-1.dll` / `libvulkan.so.1`) capabilities."""
+    core_bin = binary or get_rust_core_binary()
+    if core_bin is None:
+        return None
+    cmd = ["gpu-probe", "--gpu-backend", gpu_backend]
+    res = _run_json_subcommand(core_bin, cmd, timeout=30, return_on_error=False)
+    return res if isinstance(res, dict) and res.get("ok") is True else None
+
+
+def run_rust_gpu_bench(
+    *,
+    gpu_backend: str = "auto",
+    tu_count: int = 64,
+    macho_mb: int = 16,
+    threads: int | None = None,
+    binary: Path | None = None,
+) -> dict[str, Any] | None:
+    """Run built-in multi-stage GPU vs CPU SIMD throughput and bit-exactness benchmark."""
+    core_bin = binary or get_rust_core_binary()
+    if core_bin is None:
+        return None
+    cmd = [
+        "gpu-bench",
+        "--gpu-backend",
+        gpu_backend,
+        "--tu-count",
+        str(max(1, int(tu_count))),
+        "--macho-mb",
+        str(max(1, int(macho_mb))),
+    ]
+    if threads is not None and threads > 0:
+        cmd.extend(["--threads", str(int(threads))])
+    res = _run_json_subcommand(core_bin, cmd, timeout=300, return_on_error=False)
+    return res if isinstance(res, dict) and res.get("ok") is True else None
+
+
+def run_rust_gpu_compile(
+    input_source: str | Path,
+    output_object: str | Path,
+    *,
+    platform: str = "macos",
+    deployment_target: str = "15.0",
+    include_dirs: Sequence[str | Path] = (),
+    defines: Sequence[str] = (),
+    gpu_backend: str = "auto",
+    binary: Path | None = None,
+) -> dict[str, Any] | None:
+    """Compile C99 / lightweight Objective-C directly to 64-bit arm64 Mach-O `.o` via `apple-cross-core gpu-compile`."""
+    core_bin = binary or get_rust_core_binary()
+    if core_bin is None:
+        return None
+    in_p = Path(input_source).resolve()
+    out_p = Path(output_object).resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "gpu-compile",
+        "--input",
+        str(in_p),
+        "--output",
+        str(out_p),
+        "--platform",
+        platform,
+        "--deployment-target",
+        deployment_target,
+        "--gpu-backend",
+        gpu_backend,
+    ]
+    for inc in include_dirs:
+        cmd.extend(["-I", str(inc)])
+    for d in defines:
+        cmd.extend(["-D", str(d)])
+    res = _run_json_subcommand(core_bin, cmd, timeout=120, return_on_error=False)
+    if isinstance(res, dict) and res.get("ok") is True and out_p.is_file():
+        return res
+    return None
+
+
+def run_rust_gpu_swift_scan(
+    inputs: Sequence[str | Path],
+    *,
+    gpu_backend: str = "auto",
+    binary: Path | None = None,
+) -> dict[str, Any] | None:
+    """Scan Swift sources on GPU DFA to extract `import` DAG waves and SwiftSyntax macro triggers."""
+    core_bin = binary or get_rust_core_binary()
+    if core_bin is None or not inputs:
+        return None
+    joined = ",".join(str(Path(p).resolve()) for p in inputs)
+    cmd = ["gpu-swift-scan", "--inputs", joined, "--gpu-backend", gpu_backend]
+    res = _run_json_subcommand(core_bin, cmd, timeout=120, return_on_error=False)
+    return res if isinstance(res, dict) and res.get("ok") is True else None
+
+
+def run_rust_gpu_hybrid_compile(
+    spec: Mapping[str, Any] | None = None,
+    *,
+    compile_commands: str | Path | None = None,
+    work_dir: str | Path | None = None,
+    platform: str | None = None,
+    deployment_target: str | None = None,
+    gpu_backend: str | None = None,
+    clang_bin: str | None = None,
+    clangxx_bin: str | None = None,
+    threads: int | None = None,
+    binary: Path | None = None,
+) -> dict[str, Any] | None:
+    """Partition and compile mixed C/ObjC (2-Dispatch GPU Mega-Batch) + C++20/ARC ObjC (Clang + Auto-Multi-PCH)."""
+    core_bin = binary or get_rust_core_binary()
+    if core_bin is None:
+        return None
+    tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        if compile_commands is not None:
+            cc_p = Path(compile_commands).resolve()
+            cmd = ["gpu-hybrid-compile", "--compile-commands", str(cc_p)]
+            if work_dir is not None:
+                wd = Path(work_dir).resolve()
+                wd.mkdir(parents=True, exist_ok=True)
+                cmd.extend(["--work-dir", str(wd)])
+            if platform:
+                cmd.extend(["--platform", platform])
+            if deployment_target:
+                cmd.extend(["--deployment-target", deployment_target])
+            if gpu_backend:
+                cmd.extend(["--gpu-backend", gpu_backend])
+            if clang_bin:
+                cmd.extend(["--clang", clang_bin])
+            if clangxx_bin:
+                cmd.extend(["--clangxx", clangxx_bin])
+        elif spec is not None:
+            if work_dir is not None:
+                wd = Path(work_dir).resolve()
+                wd.mkdir(parents=True, exist_ok=True)
+            else:
+                tmp_dir = tempfile.TemporaryDirectory(prefix="apple-cross-hyb-")
+                wd = Path(tmp_dir.name).resolve()
+            spec_path = wd / ".gpu-hybrid-spec.json"
+            spec_path.write_text(json.dumps(dict(spec), ensure_ascii=False), encoding="utf-8", newline="\n")
+            cmd = ["gpu-hybrid-compile", "--spec", str(spec_path)]
+        else:
+            return None
+        if threads is not None and threads > 0:
+            cmd.extend(["--threads", str(int(threads))])
+        res = _run_json_subcommand(core_bin, cmd, timeout=600, return_on_error=False)
+        return res if isinstance(res, dict) and res.get("ok") is True else None
+    finally:
+        if tmp_dir is not None:
+            tmp_dir.cleanup()
+
+
+def run_rust_gpu_mega_compile(
+    spec: Mapping[str, Any],
+    *,
+    work_dir: str | Path | None = None,
+    threads: int | None = None,
+    allow_partial: bool = False,
+    binary: Path | None = None,
+) -> dict[str, Any] | None:
+    """Compile N C99/ObjC TUs in a single Whole-Project 2-Dispatch GPU Mega-Batch."""
+    core_bin = binary or get_rust_core_binary()
+    wasm_bin = None if core_bin is not None else get_rust_core_wasm()
+    if core_bin is None and wasm_bin is None:
+        return None
+    tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        if work_dir is not None:
+            wd = Path(work_dir).resolve()
+            wd.mkdir(parents=True, exist_ok=True)
+        else:
+            tmp_dir = tempfile.TemporaryDirectory(prefix="apple-cross-mega-")
+            wd = Path(tmp_dir.name).resolve()
+        spec_path = wd / ".gpu-mega-spec.json"
+        spec_path.write_text(json.dumps(dict(spec), ensure_ascii=False), encoding="utf-8", newline="\n")
+        cmd = ["gpu-mega-compile", "--spec", str(spec_path)]
+        if threads is not None and threads > 0:
+            cmd.extend(["--threads", str(int(threads))])
+        if core_bin is not None:
+            res = _run_json_subcommand(core_bin, cmd, timeout=300, return_on_error=allow_partial)
+        else:
+            assert wasm_bin is not None
+            preopens = [wd]
+            for u in spec.get("tus", spec.get("units", ())):
+                if isinstance(u, Mapping):
+                    for k in ("input", "output", "source", "object"):
+                        if u.get(k):
+                            preopens.append(Path(str(u[k])).resolve().parent)
+            res = _run_wasi_json_subcommand(wasm_bin, cmd, preopen_dirs=preopens, timeout=300, return_on_error=allow_partial)
+        if isinstance(res, dict):
+            if res.get("ok") is True:
+                return res
+            if allow_partial and isinstance(res.get("succeeded_tus"), int):
+                return res
+        return None
+    finally:
+        if tmp_dir is not None:
+            tmp_dir.cleanup()
+
+
+def run_rust_shader_compile(
+    *,
+    chain: str,
+    input_path: str | Path,
+    output_path: str | Path,
+    stage: str | None = None,
+    entry_point: str = "",
+    platform: str = "ios",
+    deployment_target: str = "16.0",
+    sm_arch: str = "sm_75",
+    builtin_only: bool = False,
+    binary: Path | None = None,
+) -> dict[str, Any] | None:
+    """Compile shaders across GLSL/HLSL/SPIR-V/MSL/AIR/metallib/CUDA-PTX on all 6 hosts (native + WASI)."""
+    core_bin = binary or get_rust_core_binary()
+    wasm_bin = None if core_bin is not None else get_rust_core_wasm()
+    if core_bin is None and wasm_bin is None:
+        return None
+    in_p = Path(input_path).resolve()
+    out_p = Path(output_path).resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "shader-compile",
+        "--chain",
+        chain,
+        "--input",
+        str(in_p),
+        "--output",
+        str(out_p),
+        "--platform",
+        platform,
+        "--deployment-target",
+        deployment_target,
+        "--sm-arch",
+        sm_arch,
+    ]
+    if stage:
+        cmd.extend(["--stage", stage])
+    if entry_point:
+        cmd.extend(["--entry-point", entry_point])
+    if builtin_only:
+        cmd.append("--builtin-only")
+    if core_bin is not None:
+        res = _run_json_subcommand(core_bin, cmd, timeout=120, return_on_error=False)
+    else:
+        assert wasm_bin is not None
+        res = _run_wasi_json_subcommand(
+            wasm_bin,
+            cmd,
+            preopen_dirs=[in_p.parent, out_p.parent],
+            timeout=120,
+            return_on_error=False,
+        )
+    if isinstance(res, dict) and res.get("ok") is True and out_p.is_file():
+        return res
+    return None
+
+
+def run_rust_shader_matrix(
+    *,
+    run_self_test: bool = True,
+    builtin_only: bool = False,
+    binary: Path | None = None,
+) -> dict[str, Any] | None:
+    """Run all-platform 6-chain shader compilation compatibility matrix & live self-tests."""
+    core_bin = binary or get_rust_core_binary()
+    wasm_bin = None if core_bin is not None else get_rust_core_wasm()
+    if core_bin is None and wasm_bin is None:
+        return None
+    cmd = ["shader-matrix"]
+    if run_self_test:
+        cmd.append("--run-self-test")
+    if builtin_only:
+        cmd.append("--builtin-only")
+    if core_bin is not None:
+        res = _run_json_subcommand(core_bin, cmd, timeout=120, return_on_error=False)
+    else:
+        assert wasm_bin is not None
+        res = _run_wasi_json_subcommand(wasm_bin, cmd, preopen_dirs=[Path.cwd()], timeout=120, return_on_error=False)
+    return res if isinstance(res, dict) and res.get("ok") is True else None

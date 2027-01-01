@@ -1700,21 +1700,103 @@ class _SpmWorkspaceBuilder:
             fw_args = [f"-F{fd}" for fd in out.framework_search_dirs if fd.is_dir()]
             mm_args = [f"-fmodule-map-file={mm}" for mm in sibling_mms if mm.is_file()]
 
-            def _compile_one_c(idx_src: tuple[int, Path]) -> Path:
-                idx, src = idx_src
+            import src.common as _common_mod
+            from src.rust_core import plan_and_compile_auto_pch, run_rust_gpu_mega_compile
+
+            all_spm_c = [*c_files, *cxx_files]
+            spm_plan: list[tuple[int, Path, str, list[str], Path]] = []
+            for idx, src in enumerate(all_spm_c):
                 is_cxx = src.suffix.lower() in _CXX_EXTS
                 comp = clang_cxx if is_cxx else clang_c
                 if not comp:
                     raise RuntimeError(f"Missing {w_prefix}-clang cross-compiler for {src}")
                 obj_p = obj_dir / f"c_{idx}_{src.stem}.o"
-                cc_cmd = [comp, "-O2", "-Wno-deprecated-declarations", "-DSWIFT_PACKAGE=1", *inc_args, *fw_args, f"-I{src.parent}", *(c_flags if src.suffix.lower() in (".m", ".mm") else [f for f in c_flags if "resource_bundle_accessor.h" not in f and f != "-include"])]
+                u_flags = [
+                    "-O2",
+                    "-Wno-deprecated-declarations",
+                    "-DSWIFT_PACKAGE=1",
+                    *inc_args,
+                    *fw_args,
+                    f"-I{src.parent}",
+                    *(c_flags if src.suffix.lower() in (".m", ".mm") else [f for f in c_flags if "resource_bundle_accessor.h" not in f and f != "-include"]),
+                ]
                 if src.suffix.lower() == ".m":
-                    cc_cmd.extend(["-fobjc-arc", "-fmodules", f"-fmodule-name={safe_tgt}", *mm_args])
+                    u_flags.extend(["-fobjc-arc", "-fmodules", f"-fmodule-name={safe_tgt}", *mm_args])
                 elif src.suffix.lower() == ".mm":
-                    cc_cmd.append("-fobjc-arc")
+                    u_flags.append("-fobjc-arc")
                 if is_cxx:
-                    cc_cmd.append("-std=c++20")
-                cc_cmd.extend(["-c", str(src), "-o", str(obj_p)])
+                    u_flags.append("-std=c++20")
+                spm_plan.append((idx, src, comp, u_flags, obj_p))
+
+            max_cc_workers = min(8, os.cpu_count() or 4)
+            enable_auto_pch = (run_cmd is _common_mod.run_cmd) or (os.environ.get("APPLE_CROSS_FORCE_AUTO_PCH") == "1")
+            spm_gpu_done: set[int] = set()
+            if (
+                enable_auto_pch
+                and eff_arch == "arm64"
+                and os.environ.get("APPLE_CROSS_DISABLE_GPU_CC", "").strip() != "1"
+            ):
+                spm_c_items = [
+                    it
+                    for it in spm_plan
+                    if it[1].suffix.lower() == ".c"
+                    and "-include" not in it[3]
+                    and not any(f.startswith(("-fsanitize", "-flto", "-x")) for f in it[3])
+                ]
+                if spm_c_items:
+                    mega_tus = [
+                        {
+                            "input": str(u_src),
+                            "output": str(u_out),
+                            "include_dirs": [f[2:] for f in u_flags if f.startswith("-I") and len(f) > 2],
+                            "defines": [f[2:] for f in u_flags if f.startswith("-D") and len(f) > 2],
+                        }
+                        for (_, u_src, _, u_flags, u_out) in spm_c_items
+                    ]
+                    mega_rep = run_rust_gpu_mega_compile(
+                        {
+                            "platform": platform,
+                            "deployment_target": eff_deploy,
+                            "gpu_backend": os.environ.get("APPLE_CROSS_GPU_BACKEND", "auto"),
+                            "tus": mega_tus,
+                        },
+                        work_dir=obj_dir,
+                        allow_partial=True,
+                    )
+                    if isinstance(mega_rep, dict):
+                        failed_local = {
+                            int(pair[0])
+                            for pair in mega_rep.get("failed_tus", ())
+                            if isinstance(pair, (list, tuple)) and pair
+                        }
+                        for local_i, (u_idx, _, _, _, u_out) in enumerate(spm_c_items):
+                            if local_i not in failed_local and u_out.is_file() and u_out.stat().st_size > 0:
+                                spm_gpu_done.add(u_idx)
+
+            remaining_spm_plan = [it for it in spm_plan if it[0] not in spm_gpu_done]
+            spm_units: list[dict[str, object]] = [
+                {"id": f"spm_{it[0]}", "source": str(it[1]), "compiler": it[2], "args": it[3]}
+                for it in remaining_spm_plan
+                if it[1].suffix.lower() != ".s"
+            ]
+            pch_map = plan_and_compile_auto_pch(
+                spm_units,
+                pch_dir=obj_dir / ".auto-pch",
+                compile_runner=run_cmd,
+                max_workers=max_cc_workers,
+                enabled=enable_auto_pch,
+            )
+
+            def _compile_one_c(item: tuple[int, Path, str, list[str], Path]) -> Path:
+                idx, src, comp, u_flags, obj_p = item
+                pch_file = pch_map.get(f"spm_{idx}")
+                if pch_file:
+                    try:
+                        run_cmd([comp, *u_flags, "-include-pch", pch_file, "-c", str(src), "-o", str(obj_p)])
+                        return obj_p
+                    except Exception:
+                        pass
+                cc_cmd = [comp, *u_flags, "-c", str(src), "-o", str(obj_p)]
                 try:
                     run_cmd(cc_cmd)
                 except Exception:
@@ -1726,8 +1808,10 @@ class _SpmWorkspaceBuilder:
                         raise
                 return obj_p
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
-                obj_files.extend(pool.map(_compile_one_c, enumerate([*c_files, *cxx_files])))
+            if remaining_spm_plan:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_cc_workers) as pool:
+                    list(pool.map(_compile_one_c, remaining_spm_plan))
+            obj_files.extend(it[4] for it in spm_plan)
 
         if swift_files:
             if not swiftc:

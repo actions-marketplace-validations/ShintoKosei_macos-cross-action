@@ -348,6 +348,8 @@ def test_cli_run_setup_invokes_install_rust_core_before_stage_sdk(
     monkeypatch.setenv("INPUT_WORK_DIR", str(work_dir))
     monkeypatch.setenv("INPUT_LOCAL_SDK_PATH", str(mac_sdk))
     monkeypatch.setenv("INPUT_INSTALL_CODESIGN_SHIM", "false")
+    monkeypatch.setenv("APPLE_CROSS_TOOL_CACHE", "")
+    monkeypatch.setenv("APPLE_CROSS_RUST_CORE_BIN", "")
     monkeypatch.delenv("APPLE_CROSS_TOOL_CACHE", raising=False)
     monkeypatch.delenv("APPLE_CROSS_RUST_CORE_BIN", raising=False)
 

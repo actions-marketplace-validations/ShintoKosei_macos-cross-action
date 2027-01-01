@@ -1160,10 +1160,30 @@ def create_udzo_dmg(
 ) -> Path:
     """Create a compressed Apple UDIF `UDZO` `.dmg` purely in Python with zero external tools."""
     bundle_path = Path(app_bundle)
+    if not bundle_path.is_dir():
+        raise FileNotFoundError(f"Application bundle directory does not exist: {app_bundle}")
     out_path = Path(output_dmg)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     vol_title = (volume_name.strip() or bundle_path.stem)[:27] or "Application"
+    if os.environ.get("APPLE_CROSS_DMG_PACK", "1").strip() != "0":
+        try:
+            from src.rust_core import run_rust_dmg_pack
+
+            _dmg_res = run_rust_dmg_pack(
+                app_bundle=bundle_path,
+                output_dmg=out_path,
+                volume_name=vol_title,
+                level=compression_level,
+                include_applications_symlink=include_applications_symlink,
+                restore_framework_symlinks=restore_framework_symlinks,
+                extra_symlinks=extra_symlinks,
+                deterministic=deterministic,
+            )
+            if isinstance(_dmg_res, dict) and _dmg_res.get("ok") is True and out_path.is_file():
+                return out_path
+        except Exception:
+            pass
     ts = _DETERMINISTIC_TIMESTAMP if deterministic else datetime.datetime.now(datetime.timezone.utc)
     seg_uuid = _DETERMINISTIC_SEGMENT_UUID if deterministic else uuid.uuid4()
 
